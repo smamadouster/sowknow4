@@ -602,7 +602,7 @@ services:
       # JWT_SECRET is not needed by the frontend runtime; middleware only checks
       # cookie presence and the backend validates tokens cryptographically.
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     networks:
       - sowknow-net
     depends_on:

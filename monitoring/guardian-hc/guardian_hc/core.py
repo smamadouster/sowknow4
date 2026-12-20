@@ -312,10 +312,36 @@ class GuardianHC:
                 logger.warning("plugin.heal_skipped_not_found", plugin=result.plugin)
                 continue
 
+            hint = result.heal_hint or ""
+            # Maintenance gate: no mutating heal path runs while the operator
+            # flag is active — not runbooks, plugin heals, or restarts. Health
+            # checks and alerting elsewhere keep running.
+            if maintenance_enabled():
+                container = (
+                    hint.split(":", 1)[1]
+                    if hint.startswith("restart:")
+                    else result.check_name
+                )
+                logger.warning(
+                    "maintenance.restart_blocked",
+                    container=container,
+                    source=f"plugin:{plugin.name}",
+                    flag_path=str(maintenance_flag_path()),
+                )
+                self.log_action(
+                    {
+                        "target": result.check_name,
+                        "action": "heal_blocked_maintenance",
+                        "plugin": plugin.name,
+                        "success": False,
+                        "details": "Guardian maintenance gate is active; plugin heal skipped",
+                    }
+                )
+                continue
+
             # If a runbook is defined for this check, run it instead of the
             # generic plugin.heal() path — runbooks provide ordered diagnosis
             # and targeted repair before falling back to a container restart.
-            hint = result.heal_hint or ""
             if self._runbook_engine:
                 runbook = self._runbook_engine.find(result.check_name)
                 if runbook:

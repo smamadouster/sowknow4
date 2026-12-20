@@ -54,6 +54,23 @@ class NetworkHealer:
         if not stale:
             return {"healed": False, "error": "no stale handles to delete", "actions": actions}
 
+        # Maintenance gate: never run any nftables delete/flush mutation while
+        # the operator flag is active. Checked before the first host command.
+        if maintenance_enabled():
+            logger.warning(
+                "maintenance.restart_blocked",
+                container="docker-daemon",
+                source="network_healer",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return {
+                "healed": False,
+                "action": "blocked_maintenance",
+                "error": "Guardian maintenance gate is active; network heal blocked",
+                "maintenance_blocked": True,
+                "actions": actions,
+            }
+
         logger.warning(
             "network_healer.deleting_stale_handles",
             bridges=[s["bridge"] for s in stale],

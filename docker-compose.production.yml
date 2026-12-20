@@ -128,14 +128,20 @@ services:
         limits:
           memory: 512m
           cpus: '0.5'
-    # requirepass is loaded from a root-owned config file (0640 root:1000)
-    # mounted read-only; the credential is never placed in the server argv,
-    # Compose, or Git.
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    # requirepass lives in a host-staged, root-owned 0600 config file
+    # (/run/secrets/redis.conf) bind-mounted read-only; the credential is
+    # never placed in the server argv, Compose interpolation, or Git.
+    # The entrypoint validates both /run/secrets files, copies the config into
+    # a private tmpfs owned by the redis user, then drops privileges.
+    entrypoint: ["/usr/local/bin/redis-entrypoint.sh"]
+    command: []
     volumes:
       - sowknow-redis-data:/data
-      - ./secrets/redis.conf:/usr/local/etc/redis/redis.conf:ro
-      - ./secrets/redis_password:/run/secrets/redis_password:ro
+      - /run/secrets/redis.conf:/run/secrets/redis.conf:ro
+      - /run/secrets/redis_password:/run/secrets/redis_password:ro
+      - ./docker/redis/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    tmpfs:
+      - /run/sowknow-redis:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=999,gid=1000
     networks:
       - sowknow-net
     healthcheck:
@@ -817,20 +823,22 @@ networks:
     driver: bridge
 
 # ---------------------------------------------------------------------------
-# Docker secrets — mount secret files from ./secrets/<name>
+# Docker secrets — non-Redis secret files live under ./secrets/<name>
 # Secret files contain only the raw value (no quotes, no newlines).
-# Exception: ./secrets/redis.conf contains a requirepass directive.
+#
+# Redis auth files are NOT repo secrets: the redis service bind-mounts the
+# host files /run/secrets/redis_password and /run/secrets/redis.conf
+# (root:root 0600) read-only. Stage them per
+# docs/operations/REDIS_SECRET_ROTATION_PHASE2.md. The redis entrypoint copies
+# the config into a private tmpfs (0600, redis uid 999/gid 1000) and drops
+# privileges; no credential is passed in argv or environment.
 #
 # Setup (one-time on the host):
 #   mkdir -p ./secrets
 #   echo -n "your-jwt-secret-here"      > ./secrets/jwt_secret
 #   echo -n "your-encryption-key-here"  > ./secrets/encryption_key
-#   echo -n "your-redis-password-here"  > ./secrets/redis_password
 #   echo -n "your-db-password-here"     > ./secrets/database_password
 #   chmod 600 ./secrets/*
-#   # Redis config contains requirepass and must be readable by the redis user
-#   # (uid 999 / gid 1000 in redis:7-alpine): root-owned 0640.
-#   chown root:1000 ./secrets/redis.conf && chmod 640 ./secrets/redis.conf
 #
 # Services consume secrets via <KEY>_FILE env vars, which load_secret()
 # reads automatically (see backend/app/core/config.py).
@@ -843,7 +851,5 @@ secrets:
     file: ./secrets/jwt_secret
   encryption_key:
     file: ./secrets/encryption_key
-  redis_password:
-    file: ./secrets/redis_password
   database_password:
     file: ./secrets/database_password

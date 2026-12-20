@@ -13,6 +13,30 @@ import json
 import os
 import sys
 
+
+def _require_redis_password() -> str:
+    """Resolve the Redis password or fail closed before importing app code."""
+    password = (os.getenv("REDIS_PASSWORD") or "").strip()
+    if not password:
+        password_file = os.getenv("REDIS_PASSWORD_FILE", "")
+        if password_file:
+            try:
+                with open(password_file, encoding="utf-8") as fh:
+                    password = fh.read().strip()
+            except OSError:
+                password = ""
+    if not password:
+        raise SystemExit(
+            "REDIS_PASSWORD or REDIS_PASSWORD_FILE is required; "
+            "refusing to fall back to a hardcoded credential"
+        )
+    return password
+
+
+# Fail closed before chdir/imports so a missing credential is always a clean
+# refusal, never a partial connection attempt.
+REDIS_PASSWORD = _require_redis_password()
+
 os.chdir("/app")
 sys.path.insert(0, "/app")
 
@@ -21,22 +45,6 @@ from sqlalchemy import update
 
 from app.database import AsyncSessionLocal
 from app.models.document import Document
-
-
-REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or ""
-if not REDIS_PASSWORD:
-    _password_file = os.getenv("REDIS_PASSWORD_FILE", "")
-    if _password_file:
-        try:
-            with open(_password_file, encoding="utf-8") as _fh:
-                REDIS_PASSWORD = _fh.read().strip()
-        except OSError:
-            REDIS_PASSWORD = ""
-if not REDIS_PASSWORD:
-    raise SystemExit(
-        "REDIS_PASSWORD or REDIS_PASSWORD_FILE is required; "
-        "refusing to fall back to a hardcoded credential"
-    )
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_URL = f"redis://:{REDIS_PASSWORD}@{REDIS_HOST}:6379/0"

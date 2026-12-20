@@ -1,0 +1,159 @@
+"""Phase 1 (Redis rotation) script-level tests.
+
+These tests use dummy credentials and temp files only. They do not read
+production .env/.secrets files, do not start containers, and do not use the
+network.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHECKER = REPO_ROOT / "scripts" / "verify_redis_env.py"
+UNBLOCK = REPO_ROOT / "scripts" / "unblock_pipeline.py"
+
+
+def _run_checker(tmp_path: Path, env_text: str, secrets_text: str, live_text: str | None,
+                 *extra: str) -> subprocess.CompletedProcess:
+    env_path = tmp_path / ".env"
+    secrets_path = tmp_path / ".secrets"
+    live_path = tmp_path / "live_secret"
+    env_path.write_text(env_text, encoding="utf-8")
+    secrets_path.write_text(secrets_text, encoding="utf-8")
+    args = [sys.executable, str(CHECKER), "--env-file", str(env_path),
+            "--secrets-file", str(secrets_path), "--live-secret", str(live_path),
+            *extra]
+    if live_text is not None:
+        live_path.write_text(live_text, encoding="utf-8")
+    return subprocess.run(args, capture_output=True, text=True, timeout=20)
+
+
+def _assert_hash_only(output: str, *raw_values: str) -> None:
+    for raw in raw_values:
+        assert raw not in output
+    assert not re.search(r"[0-9a-f]{64}", output)
+
+
+def test_checker_reports_match_and_updated_and_effective_bot_value(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=dummy-old-value-111\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "dummy-new-value-222\n",
+    )
+    assert proc.returncode == 1
+    assert re.search(r"REDIS_PASSWORD\s+UPDATED", proc.stdout)
+    assert re.search(r"REDIS_PASSWORD\s+MATCH_LIVE", proc.stdout)
+    assert "effective[telegram-bot] REDIS_PASSWORD MATCH_LIVE" in proc.stdout
+    assert "RESULT=FAIL" in proc.stdout
+    _assert_hash_only(proc.stdout, "dummy-old-value-111", "dummy-new-value-222")
+
+
+def test_checker_passes_only_when_all_present_rows_match_live(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "dummy-new-value-222\n",
+        "--require-in-both",
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.count("MATCH_LIVE") >= 3
+    assert "RESULT=OK" in proc.stdout
+    _assert_hash_only(proc.stdout, "dummy-new-value-222")
+
+
+def test_checker_reports_missing_and_requires_presence_in_both_files(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "# no redis key here\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "dummy-new-value-222\n",
+        "--require-in-both",
+    )
+    assert proc.returncode == 1
+    assert re.search(r"REDIS_PASSWORD\s+MISSING", proc.stdout)
+    assert "effective[telegram-bot] REDIS_PASSWORD MATCH_LIVE" in proc.stdout
+    assert "RESULT=FAIL" in proc.stdout
+
+
+def test_checker_supports_percent_encoded_password_in_redis_url(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=p@ss-dummy\n"
+        "REDIS_URL=redis://:p%40ss-dummy@redis:6379/0\n",
+        "REDIS_PASSWORD=p@ss-dummy\n"
+        "REDIS_URL=redis://:p%40ss-dummy@redis:6379/0\n",
+        "p@ss-dummy\n",
+        "--require-in-both",
+    )
+    assert proc.returncode == 0
+    assert re.search(r"REDIS_URL\s+MATCH_LIVE", proc.stdout)
+    assert "effective[env] REDIS_URL MATCH_LIVE" in proc.stdout
+    _assert_hash_only(proc.stdout, "p@ss-dummy", "p%40ss-dummy")
+
+
+def test_checker_exit_2_when_live_secret_missing(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        None,
+    )
+    assert proc.returncode == 2
+    assert "live_secret=" in proc.stdout
+    assert "MISSING" in proc.stdout
+
+
+def _clean_unblock_env(**overrides: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("REDIS_PASSWORD", "REDIS_PASSWORD_FILE")}
+    env.update(overrides)
+    return env
+
+
+def test_unblock_pipeline_fails_closed_with_env_and_file_absent(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, str(UNBLOCK)],
+        env=_clean_unblock_env(),
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode != 0
+    assert "refusing to fall back to a hardcoded credential" in proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
+
+
+def test_unblock_pipeline_fails_closed_with_missing_password_file(tmp_path):
+    missing = tmp_path / "absent-password-file"
+    proc = subprocess.run(
+        [sys.executable, str(UNBLOCK)],
+        env=_clean_unblock_env(REDIS_PASSWORD_FILE=str(missing)),
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode != 0
+    assert "refusing to fall back to a hardcoded credential" in proc.stderr
+
+
+def test_unblock_pipeline_fails_closed_with_empty_password_file(tmp_path):
+    empty = tmp_path / "empty-password-file"
+    empty.write_text("", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(UNBLOCK)],
+        env=_clean_unblock_env(REDIS_PASSWORD_FILE=str(empty)),
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode != 0
+    assert "refusing to fall back to a hardcoded credential" in proc.stderr

@@ -866,7 +866,7 @@ tail -f /var/log/letsencrypt/renew.log
 
 ```bash
 # 1. Test connection
-docker-compose exec redis redis-cli -a $REDIS_PASSWORD ping
+docker-compose exec redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --no-auth-warning ping'
 
 # 2. Check memory
 docker-compose exec redis redis-cli INFO memory

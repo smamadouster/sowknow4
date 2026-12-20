@@ -23,6 +23,7 @@ from guardian_hc.checks.vps_load import VpsLoadChecker
 from guardian_hc.checks.network_health import NetworkHealthChecker
 from guardian_hc.checks.celery_health import CeleryHealthChecker
 from guardian_hc.healers.container_healer import ContainerHealer
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
 from guardian_hc.healers.disk_healer import DiskHealer
 from guardian_hc.healers.ssl_healer import SslHealer
 from guardian_hc.healers.network_healer import NetworkHealer
@@ -416,8 +417,16 @@ class GuardianHC:
                 if heal_result is not None:
                     if hint.startswith("restart:"):
                         container = hint.split(":", 1)[1]
-                        self._get_tracker(container).record_attempt(heal_result.success)
-                        self._save_tracker_state()
+                        if maintenance_enabled():
+                            logger.warning(
+                                "maintenance.restart_blocked",
+                                container=container,
+                                source=f"plugin:{plugin.name}",
+                                flag_path=str(maintenance_flag_path()),
+                            )
+                        else:
+                            self._get_tracker(container).record_attempt(heal_result.success)
+                            self._save_tracker_state()
 
                     self.log_action(
                         {
@@ -520,6 +529,50 @@ class GuardianHC:
         self, svc: ServiceConfig, reason: str, results: dict
     ) -> bool:
         """Attempt container restart with cooldown + post-heal verification."""
+        if maintenance_enabled():
+            results["failed"] += 1
+            results["events"].append(
+                AlertEvent(
+                    event_id=(
+                        f"{results['level']}-{svc.name}-{reason}-maintenance_blocked-"
+                        f"{int(datetime.now(timezone.utc).timestamp())}"
+                    ),
+                    severity="CRITICAL",
+                    service=svc.name,
+                    container=svc.container,
+                    check_type=f"{reason}_maintenance_blocked",
+                    patrol_level=results["level"],
+                    timestamp=datetime.now(timezone.utc),
+                    summary=(
+                        f"{svc.name} needs healing ({reason}) but Guardian "
+                        "maintenance gate is active"
+                    ),
+                    details=(
+                        f"Restart blocked by maintenance flag {maintenance_flag_path()}. "
+                        "No restart attempted; alerting continues."
+                    ),
+                    heal_attempted=False,
+                    heal_success=None,
+                    heal_action=None,
+                    restart_attempts=0,
+                    restart_suppressed=False,
+                )
+            )
+            self.log_action(
+                {
+                    "target": svc.name,
+                    "action": "heal_blocked_maintenance",
+                    "reason": reason,
+                    "flag_path": str(maintenance_flag_path()),
+                }
+            )
+            logger.warning(
+                "maintenance.restart_blocked",
+                container=svc.container,
+                source="v1_auto_heal",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return False
         tracker = self._get_tracker(svc.container)
         can, msg = tracker.can_restart()
         if not can:
@@ -998,9 +1051,6 @@ class GuardianHC:
                         "backend_url": "http://backend:8000",
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": _resolve_env(
-                            v2.celery.get("redis_password", "")
-                        ),
                         "nginx_url": "http://localhost",
                     }
                 )
@@ -1015,9 +1065,6 @@ class GuardianHC:
                         "backend_url": "http://backend:8000",
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": _resolve_env(
-                            v2.celery.get("redis_password", "")
-                        ),
                     }
                 )
             )
@@ -1036,7 +1083,6 @@ class GuardianHC:
                         ),
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": v2.celery.get("redis_password", ""),
                     }
                 )
             )

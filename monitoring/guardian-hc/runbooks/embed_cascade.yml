@@ -15,7 +15,7 @@ steps:
     action: exec
     container: sowknow-redis
     command: >-
-      redis-cli {redis_auth} LLEN pipeline.embed
+      REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed
     expect_returncode: 0
     timeout: 10
     on_success: purge_queue
@@ -27,7 +27,7 @@ steps:
     action: exec
     container: sowknow-redis
     command: >-
-      redis-cli {redis_auth} LTRIM pipeline.embed 1 0
+      REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0
     expect_returncode: 0
     timeout: 10
     on_success: restart_embed_server
@@ -83,6 +83,6 @@ steps:
       Embed server CPU cascade persists after queue purge and restart.
       Manual investigation needed:
       • `docker logs sowknow-embed-server`
-      • `docker exec sowknow-redis redis-cli LLEN pipeline.embed`
+      • `docker exec sowknow-redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed'`
       • Check for mass upload or backfill task flooding the queue
     terminal: true

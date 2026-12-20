@@ -10,6 +10,7 @@ Checks:
 import asyncio
 import json
 import httpx
+from guardian_hc.redis_auth import redis_cli_argv
 
 
 class CeleryHealthChecker:
@@ -17,7 +18,6 @@ class CeleryHealthChecker:
         c = config or {}
         self.redis_host = c.get("redis_host", "redis")
         self.redis_port = c.get("redis_port", 6379)
-        self.redis_password = c.get("redis_password", "")
         self.max_queue_depth = c.get("max_queue_depth", 100)
         self.worker_container = c.get("worker_container", "sowknow-celery-worker")
         self.beat_container = c.get("beat_container", "sowknow-celery-beat")
@@ -69,39 +69,43 @@ class CeleryHealthChecker:
             }
 
     async def _check_queue_depth(self) -> dict:
-        """Check Celery queue depth via Redis LLEN."""
+        """Check Celery queue depth via Redis LLEN (auth from container secret file)."""
+        queues = [
+            "celery", "document_processing", "scheduled",
+            "pipeline.embed", "pipeline.entities", "pipeline.ocr",
+            "pipeline.articles", "pipeline.index", "pipeline.chunk",
+            "collections",
+        ]
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.redis_host, self.redis_port), timeout=5)
-
-            # AUTH if password set
-            if self.redis_password:
-                writer.write(f"AUTH {self.redis_password}\r\n".encode())
-                await writer.drain()
-                auth_resp = await asyncio.wait_for(reader.readline(), timeout=3)
-                if not auth_resp.startswith(b"+OK"):
-                    writer.close()
-                    return {"check": "celery_queue", "error": "Redis AUTH failed", "needs_healing": False}
-
-            # Check all relevant Celery queues
             total_depth = 0
-            queues = [
-                "celery", "document_processing", "scheduled",
-                "pipeline.embed", "pipeline.entities", "pipeline.ocr",
-                "pipeline.articles", "pipeline.index", "pipeline.chunk",
-                "collections",
-            ]
             queue_details = {}
             for queue in queues:
-                writer.write(f"LLEN {queue}\r\n".encode())
-                await writer.drain()
-                resp = await asyncio.wait_for(reader.readline(), timeout=3)
-                depth = int(resp.decode().strip().lstrip(":"))
+                proc = await asyncio.create_subprocess_exec(
+                    *redis_cli_argv("LLEN", queue),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, _stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=5
+                    )
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    return {
+                        "check": "celery_queue",
+                        "error": "Redis LLEN timed out",
+                        "needs_healing": False,
+                    }
+                if proc.returncode != 0:
+                    return {
+                        "check": "celery_queue",
+                        "error": "Redis LLEN failed",
+                        "needs_healing": False,
+                    }
+                depth = int(stdout.decode().strip().split()[-1])
                 queue_details[queue] = depth
                 total_depth += depth
-
-            writer.close()
-            await writer.wait_closed()
 
             # Flag if pipeline-specific queues are stalled (deep but not moving)
             embed_depth = queue_details.get("pipeline.embed", 0)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import httpx
 import structlog
 
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+
 logger = structlog.get_logger()
 
 
@@ -172,6 +174,14 @@ class TelegramCommandHandler:
     async def _cmd_heal(self, args: list) -> str:
         if not args:
             return "Usage: /gheal <service-name>"
+        if maintenance_enabled():
+            logger.warning(
+                "maintenance.restart_blocked",
+                container=args[0],
+                source="/gheal",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return "🔒 Guardian maintenance gate is active — restart blocked."
         service = args[0]
         # Find container for service
         for svc in getattr(self._guardian, 'config', None).services or []:

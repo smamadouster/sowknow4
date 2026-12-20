@@ -23,7 +23,21 @@ from app.database import AsyncSessionLocal
 from app.models.document import Document
 
 
-REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "Tata266Zx88")
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or ""
+if not REDIS_PASSWORD:
+    _password_file = os.getenv("REDIS_PASSWORD_FILE", "")
+    if _password_file:
+        try:
+            with open(_password_file, encoding="utf-8") as _fh:
+                REDIS_PASSWORD = _fh.read().strip()
+        except OSError:
+            REDIS_PASSWORD = ""
+if not REDIS_PASSWORD:
+    raise SystemExit(
+        "REDIS_PASSWORD or REDIS_PASSWORD_FILE is required; "
+        "refusing to fall back to a hardcoded credential"
+    )
+
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_URL = f"redis://:{REDIS_PASSWORD}@{REDIS_HOST}:6379/0"
 

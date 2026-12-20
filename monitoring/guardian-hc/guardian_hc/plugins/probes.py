@@ -13,6 +13,7 @@ import structlog
 
 from guardian_hc.alerts import _resolve_env
 from guardian_hc.healers.container_healer import ContainerHealer
+from guardian_hc.redis_auth import redis_cli_argv
 from guardian_hc.plugin import (
     CheckContext,
     CheckResult,
@@ -58,7 +59,6 @@ class ProbesPlugin(GuardianPlugin):
         self._backend_url: str = config.get("backend_url", "http://localhost:8000")
         self._redis_host: str = config.get("redis_host", "localhost")
         self._redis_port: int = int(config.get("redis_port", 6379))
-        self._redis_password: str = config.get("redis_password", "")
         self._nginx_url: str = config.get("nginx_url", "http://localhost:80")
         # service_account may be a dict {username, password} or a bare string
         # (name only, no credentials). Normalise to dict to keep usage consistent.
@@ -238,12 +238,8 @@ class ProbesPlugin(GuardianPlugin):
         )
 
     def _redis_cli_cmd(self, *args: str) -> list[str]:
-        """Build a redis-cli docker exec command, injecting auth if configured."""
-        cmd = ["docker", "exec", "sowknow-redis", "redis-cli"]
-        if self._redis_password:
-            cmd += ["--no-auth-warning", "-a", self._redis_password]
-        cmd += list(args)
-        return cmd
+        """Build a secret-free redis-cli docker exec command (auth via container secret file)."""
+        return redis_cli_argv(*args)
 
     async def _check_redis_deep(self, ctx: CheckContext) -> CheckResult:
         """Deep Redis health: PING, memory usage, DBSIZE."""
@@ -262,9 +258,9 @@ class ProbesPlugin(GuardianPlugin):
                         check_name="redis_deep",
                         status="fail",
                         severity=Severity.CRITICAL,
-                        summary="redis_deep probe config error: Redis requires auth but probe has no password",
+                        summary="redis_deep probe config error: Redis requires auth but secret-file auth failed",
                         details={"stdout": ping_proc.stdout[:200],
-                                 "hint": "Set redis_password in guardian-hc.yml plugins.probes config"},
+                                 "hint": "Ensure /run/secrets/redis_password is mounted read-only in sowknow-redis and matches requirepass"},
                         needs_healing=False,
                     )
                 return CheckResult(
@@ -991,7 +987,7 @@ class ProbesPlugin(GuardianPlugin):
     async def _heal_redis_memory_purge(self) -> HealResult:
         try:
             proc = subprocess.run(
-                ["docker", "exec", "sowknow-redis", "redis-cli", "MEMORY", "PURGE"],
+                redis_cli_argv("MEMORY", "PURGE"),
                 capture_output=True, text=True, timeout=15,
             )
             success = proc.returncode == 0

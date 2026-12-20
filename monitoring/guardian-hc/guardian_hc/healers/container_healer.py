@@ -1,9 +1,18 @@
 import asyncio
+
 import httpx
+import structlog
+
+from guardian_hc.maintenance import blocked_payload, maintenance_enabled, record_block
+
+logger = structlog.get_logger()
 
 
 class ContainerHealer:
     async def heal(self, container_name: str, rebuild: bool = False, compose_file: str = "") -> dict:
+        if maintenance_enabled():
+            record_block(logger, container_name, "container_healer")
+            return blocked_payload(container_name, "container_healer")
         try:
             transport = httpx.AsyncHTTPTransport(uds="/var/run/docker.sock")
             async with httpx.AsyncClient(transport=transport, base_url="http://docker", timeout=30) as client:

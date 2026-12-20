@@ -15,6 +15,8 @@ Commands run on the HOST via nsenter (PID 1).
 import asyncio
 import structlog
 
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+
 logger = structlog.get_logger()
 
 
@@ -105,12 +107,23 @@ class NetworkHealer:
         )
         if rc == 0:
             actions.append("fallback: nftables raw PREROUTING flushed")
-            rc2, _, _ = await _host_exec(
-                "systemctl", "restart", "docker",
-                timeout=60,
-            )
-            if rc2 == 0:
-                actions.append("fallback: Docker daemon restarted")
+            if maintenance_enabled():
+                logger.warning(
+                    "maintenance.restart_blocked",
+                    container="docker-daemon",
+                    source="network_healer",
+                    flag_path=str(maintenance_flag_path()),
+                )
+                actions.append(
+                    "fallback: Docker daemon restart skipped — maintenance gate active"
+                )
+            else:
+                rc2, _, _ = await _host_exec(
+                    "systemctl", "restart", "docker",
+                    timeout=60,
+                )
+                if rc2 == 0:
+                    actions.append("fallback: Docker daemon restarted")
 
         healed = bool(deleted) or (rc == 0 and rc2 == 0)
         logger.info("network_healer.complete", healed=healed, actions=actions)

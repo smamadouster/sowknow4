@@ -154,6 +154,26 @@ def test_core_plugin_heal_aborts_before_plugin_heal_when_gated(tmp_path, monkeyp
     assert any(a.get("action") == "heal_blocked_maintenance" for a in guardian._history)
 
 
+def test_core_inner_gate_blocks_immediately_before_plugin_heal(
+    tmp_path, monkeypatch
+):
+    """Outer gate passes, then the flag appears before plugin.heal()."""
+    monkeypatch.setenv("GUARDIAN_MAINTENANCE_FLAG", str(_flag(tmp_path)))
+    checks = iter([False, True])
+    monkeypatch.setattr(
+        "guardian_hc.core.maintenance_enabled",
+        lambda: next(checks),
+    )
+    plugin = _FakePlugin()
+    guardian = _guardian_with_fake_plugin(plugin)
+
+    results = asyncio.run(guardian.run_plugin_heals([_check_result()]))
+
+    assert plugin.calls == 0
+    assert results == []
+    assert any(a.get("action") == "heal_blocked_maintenance" for a in guardian._history)
+
+
 def test_core_runbook_does_not_execute_when_gated(tmp_path, monkeypatch):
     flag = _flag(tmp_path)
     flag.write_text("operator hold\n", encoding="utf-8")

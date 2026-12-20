@@ -117,24 +117,30 @@ class NetworkHealer:
         # Step 3: Fallback — flush entire chain + restart Docker
         # Used when surgical deletion wasn't sufficient (e.g. nft version quirk).
         logger.warning("network_healer.fallback_flush", reason="probe still failing after handle deletion")
+        rc = 1  # tracks fallback nft flush success
         rc2 = 1  # tracks docker restart success in fallback
-        rc, _, err = await _host_exec(
-            "nft", "flush", "chain", "ip", "raw", "PREROUTING",
-            timeout=10,
-        )
-        if rc == 0:
-            actions.append("fallback: nftables raw PREROUTING flushed")
-            if maintenance_enabled():
-                logger.warning(
-                    "maintenance.restart_blocked",
-                    container="docker-daemon",
-                    source="network_healer",
-                    flag_path=str(maintenance_flag_path()),
-                )
-                actions.append(
-                    "fallback: Docker daemon restart skipped — maintenance gate active"
-                )
-            else:
+
+        # The gate can become active after the pre-delete check; re-check
+        # before the fallback nft flush so no fallback mutation runs while
+        # maintenance is paused.
+        fallback_blocked = maintenance_enabled()
+        if fallback_blocked:
+            logger.warning(
+                "maintenance.restart_blocked",
+                container="docker-daemon",
+                source="network_healer",
+                flag_path=str(maintenance_flag_path()),
+            )
+            actions.append(
+                "fallback: nftables flush and Docker daemon restart skipped — maintenance gate active"
+            )
+        else:
+            rc, _, err = await _host_exec(
+                "nft", "flush", "chain", "ip", "raw", "PREROUTING",
+                timeout=10,
+            )
+            if rc == 0:
+                actions.append("fallback: nftables raw PREROUTING flushed")
                 rc2, _, _ = await _host_exec(
                     "systemctl", "restart", "docker",
                     timeout=60,
@@ -144,7 +150,13 @@ class NetworkHealer:
 
         healed = bool(deleted) or (rc == 0 and rc2 == 0)
         logger.info("network_healer.complete", healed=healed, actions=actions)
-        return {"healed": healed, "actions": actions}
+        result = {"healed": healed, "actions": actions}
+        if fallback_blocked:
+            result.update(
+                action="blocked_maintenance",
+                maintenance_blocked=True,
+            )
+        return result
 
     async def _tcp_probe_verify(self) -> bool:
         """Quick TCP probe: backend → redis:6379. Returns True if OK."""

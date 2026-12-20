@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / "scripts" / "verify_redis_env.py"
 UNBLOCK = REPO_ROOT / "scripts" / "unblock_pipeline.py"
@@ -56,13 +58,89 @@ def test_checker_reports_match_and_updated_and_effective_bot_value(tmp_path):
 def test_checker_passes_only_when_all_present_rows_match_live(tmp_path):
     proc = _run_checker(
         tmp_path,
-        "REDIS_PASSWORD=dummy-new-value-222\n",
-        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n"
+        "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n"
+        "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
         "dummy-new-value-222\n",
         "--require-in-both",
     )
     assert proc.returncode == 0
     assert proc.stdout.count("MATCH_LIVE") >= 3
+    assert "RESULT=OK" in proc.stdout
+    _assert_hash_only(proc.stdout, "dummy-new-value-222")
+
+
+def test_checker_fails_when_redis_url_missing_from_env(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n"
+        "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+        "dummy-new-value-222\n",
+    )
+    assert proc.returncode == 1
+    assert re.search(r"REDIS_URL\s+MISSING", proc.stdout)
+    assert "RESULT=FAIL" in proc.stdout
+    _assert_hash_only(proc.stdout, "dummy-new-value-222")
+
+
+@pytest.mark.parametrize(
+    "env_text, secrets_text, expected",
+    [
+        (
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            "REDIS_PASSWORD=dummy-new-value-222\n"
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            r"REDIS_PASSWORD\s+MISSING",
+        ),
+        (
+            "REDIS_PASSWORD=dummy-new-value-222\n"
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            r"REDIS_PASSWORD\s+MISSING",
+        ),
+        (
+            "REDIS_PASSWORD=dummy-old-value-111\n"
+            "REDIS_URL=redis://:dummy-old-value-111@redis:6379/0\n",
+            "REDIS_PASSWORD=dummy-new-value-222\n"
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            r"REDIS_PASSWORD\s+UPDATED",
+        ),
+        (
+            "REDIS_PASSWORD=dummy-new-value-222\n"
+            "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+            "REDIS_PASSWORD=dummy-old-value-111\n"
+            "REDIS_URL=redis://:dummy-old-value-111@redis:6379/0\n",
+            r"REDIS_PASSWORD\s+UPDATED",
+        ),
+    ],
+)
+def test_checker_fails_closed_on_missing_or_stale_password(
+    tmp_path, env_text, secrets_text, expected
+):
+    proc = _run_checker(
+        tmp_path, env_text, secrets_text, "dummy-new-value-222\n"
+    )
+    assert proc.returncode == 1
+    assert re.search(expected, proc.stdout)
+    assert "RESULT=FAIL" in proc.stdout
+    _assert_hash_only(
+        proc.stdout, "dummy-old-value-111", "dummy-new-value-222"
+    )
+
+
+def test_checker_allows_missing_redis_url_in_secrets_when_env_matches(tmp_path):
+    proc = _run_checker(
+        tmp_path,
+        "REDIS_PASSWORD=dummy-new-value-222\n"
+        "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "dummy-new-value-222\n",
+    )
+    assert proc.returncode == 0
+    assert re.search(r"REDIS_URL\s+MISSING", proc.stdout)
+    assert "effective[env] REDIS_URL MATCH_LIVE" in proc.stdout
     assert "RESULT=OK" in proc.stdout
     _assert_hash_only(proc.stdout, "dummy-new-value-222")
 

@@ -39,8 +39,18 @@ check_secret_file() {
     [ "$2" = "600" ] || fail "secret file must be mode 0600: $host_file"
 }
 
+check_requirepass() {
+    [ -s "$SECRET_CONFIG" ] || fail "redis config file is empty"
+    if grep -Eiq '^[[:space:]]*requirepass[[:space:]]*$' "$SECRET_CONFIG"; then
+        fail "redis config has empty requirepass directive"
+    fi
+    grep -Eiq '^[[:space:]]*requirepass[[:space:]]+[^[:space:]]' "$SECRET_CONFIG" ||
+        fail "redis config missing non-empty requirepass directive"
+}
+
 check_secret_file "$SECRET_PASSWORD"
 check_secret_file "$SECRET_CONFIG"
+check_requirepass
 
 [ -s "$SECRET_PASSWORD" ] || fail "redis password file is empty"
 [ -d "$RUNTIME_DIR" ] || fail "runtime tmpfs directory missing: $RUNTIME_DIR"

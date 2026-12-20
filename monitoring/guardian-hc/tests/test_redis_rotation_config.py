@@ -61,6 +61,21 @@ def test_wrapper_is_executable_root_drop_and_secret_free_argv():
     assert all("SECRET" not in line for line in exec_lines)
 
 
+def test_wrapper_rejects_empty_or_missing_requirepass_config():
+    text = WRAPPER.read_text(encoding="utf-8")
+    assert '[ -s "$SECRET_CONFIG" ]' in text
+    assert "grep -Eiq" in text
+    assert "requirepass[[:space:]]*$" in text
+    assert "requirepass[[:space:]]+[^[:space:]]" in text
+    assert "empty requirepass directive" in text
+    assert "missing non-empty requirepass directive" in text
+    # The validation must run before the config is copied or redis starts.
+    validation = text.index("missing non-empty requirepass directive")
+    copy_config = text.index('cp "$SECRET_CONFIG"')
+    exec_redis = text.index("exec setpriv")
+    assert validation < copy_config < exec_redis
+
+
 def test_guardian_redis_auth_helper_has_no_password_argv():
     argv = redis_cli_argv("PING")
     joined = " ".join(argv)

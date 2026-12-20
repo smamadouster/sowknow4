@@ -438,21 +438,39 @@ class GuardianHC:
                     )
                     continue
 
+            # Final gate immediately before the mutating plugin call: the
+            # maintenance flag can appear while runbook selection and restart
+            # bookkeeping above are running.
+            if maintenance_enabled():
+                container = (
+                    hint.split(":", 1)[1]
+                    if hint.startswith("restart:")
+                    else result.check_name
+                )
+                logger.warning(
+                    "maintenance.restart_blocked",
+                    container=container,
+                    source=f"plugin:{plugin.name}",
+                    flag_path=str(maintenance_flag_path()),
+                )
+                self.log_action(
+                    {
+                        "target": result.check_name,
+                        "action": "heal_blocked_maintenance",
+                        "plugin": plugin.name,
+                        "success": False,
+                        "details": "Guardian maintenance gate is active; plugin heal skipped",
+                    }
+                )
+                continue
+
             try:
                 heal_result = await plugin.heal(result)
                 if heal_result is not None:
                     if hint.startswith("restart:"):
                         container = hint.split(":", 1)[1]
-                        if maintenance_enabled():
-                            logger.warning(
-                                "maintenance.restart_blocked",
-                                container=container,
-                                source=f"plugin:{plugin.name}",
-                                flag_path=str(maintenance_flag_path()),
-                            )
-                        else:
-                            self._get_tracker(container).record_attempt(heal_result.success)
-                            self._save_tracker_state()
+                        self._get_tracker(container).record_attempt(heal_result.success)
+                        self._save_tracker_state()
 
                     self.log_action(
                         {

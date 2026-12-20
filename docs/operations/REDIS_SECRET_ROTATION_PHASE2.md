@@ -52,8 +52,25 @@ Phase 2; it is not executed by Phase 1.
 
 ## Host staging (do not print values)
 
-Set the source config path used by the old Redis (`SRC_REDIS_CONF` = the
-currently deployed root-only config source; never print it). Run as root.
+Run as root while the old Redis container (`sowknow-redis`) is still running.
+The root-only helper below:
+
+- reads the running container's Redis argv with `docker inspect` and drops
+  `--requirepass` (the old credential is used only in memory/stdin for
+  `CONFIG GET` and is never printed or put in host argv);
+- reads the live value of every remaining Redis directive with
+  `REDISCLI_AUTH` read from stdin, so the password is not in argv;
+- renders `/run/secrets/redis.conf` from those preserved settings plus the
+  newly staged `/run/secrets/redis_password` (96 lowercase hex, generated
+  once and reused, and rejected if it is the exposed legacy `7c776372`
+  credential);
+- verifies, before any Redis recreation, that every staged non-secret
+  directive still equals the running server's value and that `requirepass`
+  equals `/run/secrets/redis_password`.
+
+`--stage` writes both files; `--verify` performs only the pre-recreation
+settings/password consistency check. The helper never prints a password or
+the old credential.
 
 ```sh
 # 1. Gate ON directory/file BEFORE any new gated Guardian starts.
@@ -61,27 +78,270 @@ install -d -o root -g root -m 0755 /var/lib/guardian-maintenance
 install -o root -g root -m 0644 /dev/null \
   /var/lib/guardian-maintenance/redis-rotation.flag
 
-# 2. Host secrets directory.
+# 2. Host secrets directory and root-only staging helper (no secrets in it).
 install -d -o root -g root -m 0755 /run/secrets
-umask 077
+install -m 0700 -o root -g root /dev/null /root/stage-redis-secret.py
+cat > /root/stage-redis-secret.py <<'PY'
+#!/usr/bin/env python3
+"""Stage and verify the host Redis secret/config without printing values."""
+from __future__ import annotations
 
-# New credential written directly to a root-only file: no stdout, no argv.
-openssl rand -hex 48 > /run/secrets/redis_password
-chown root:root /run/secrets/redis_password
-chmod 0600 /run/secrets/redis_password
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-# Render the full Redis config from the current config, replacing only the
-# requirepass line. All other Redis settings (appendonly, maxmemory, policy,
-# etc.) are preserved. The password is read from a file into a shell variable;
-# it is never echoed or passed as an argument to an external command.
-IFS= read -r NEW_REDIS_PASSWORD < /run/secrets/redis_password
-{
-  grep -v '^[[:space:]]*requirepass[[:space:]]' "$SRC_REDIS_CONF"
-  printf 'requirepass %s\n' "$NEW_REDIS_PASSWORD"
-} > /run/secrets/redis.conf
-unset NEW_REDIS_PASSWORD
-chown root:root /run/secrets/redis.conf
-chmod 0600 /run/secrets/redis.conf
+CONTAINER = "sowknow-redis"
+SECRETS_DIR = Path("/run/secrets")
+PASSWORD_FILE = SECRETS_DIR / "redis_password"
+CONFIG_FILE = SECRETS_DIR / "redis.conf"
+LEGACY_PREFIX = "7c776372"
+ALLOWED_DIRECTIVES = {
+    "appendonly",
+    "appendfilename",
+    "appendfsync",
+    "auto-aof-rewrite-percentage",
+    "auto-aof-rewrite-min-size",
+    "aof-use-rdb-preamble",
+    "save",
+    "dir",
+    "dbfilename",
+    "maxmemory",
+    "maxmemory-policy",
+    "maxmemory-samples",
+    "timeout",
+    "tcp-keepalive",
+    "databases",
+    "no-appendfsync-on-rewrite",
+}
+
+
+def fail(message: str) -> None:
+    raise SystemExit("redis-staging: " + message)
+
+
+def inspect_state() -> dict:
+    proc = subprocess.run(
+        ["docker", "inspect", CONTAINER],
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        fail("cannot inspect running Redis container")
+    try:
+        return json.loads(proc.stdout)[0]
+    except (ValueError, IndexError):
+        fail("invalid docker inspect output")
+
+
+def parse_current(state: dict) -> tuple[dict[str, str], str]:
+    cmd = state.get("Config", {}).get("Cmd") or []
+    directives: dict[str, str] = {}
+    old_password = ""
+    i = 0
+    while i < len(cmd):
+        token = cmd[i]
+        if not token.startswith("--"):
+            i += 1
+            continue
+        if "=" in token:
+            key, value = token[2:].split("=", 1)
+            i += 1
+        else:
+            key = token[2:]
+            if i + 1 >= len(cmd):
+                fail("cannot parse current Redis argv")
+            value = cmd[i + 1]
+            i += 2
+        key = key.lower()
+        if key == "requirepass":
+            old_password = value
+            continue
+        if key not in ALLOWED_DIRECTIVES:
+            fail("unsupported current Redis option: " + key)
+        directives[key] = value
+    if not old_password:
+        for entry in state.get("Config", {}).get("Env") or []:
+            if entry.startswith("REDIS_PASSWORD="):
+                old_password = entry.split("=", 1)[1]
+                break
+    if not old_password:
+        fail("cannot locate current Redis credential")
+    return directives, old_password
+
+
+def live_config(old_password: str, keys: set[str]) -> dict[str, str]:
+    if not keys:
+        return {}
+    script = (
+        'IFS= read -r P; export REDISCLI_AUTH="$P"; '
+        'exec redis-cli --no-auth-warning --raw CONFIG GET "$@"'
+    )
+    proc = subprocess.run(
+        ["docker", "exec", "-i", CONTAINER, "sh", "-c", script, "sh", *sorted(keys)],
+        input=old_password + "\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        fail("CONFIG GET failed against the running Redis")
+    lines = proc.stdout.splitlines()
+    if len(lines) != 2 * len(keys):
+        fail("unexpected CONFIG GET output")
+    live: dict[str, str] = {}
+    for i in range(0, len(lines), 2):
+        live[lines[i]] = lines[i + 1]
+    return live
+
+
+def render_conf(live: dict[str, str], new_password: str) -> str:
+    lines: list[str] = []
+    for key in sorted(live):
+        value = live[key]
+        if key == "save":
+            if value.strip():
+                parts = value.split()
+                if len(parts) % 2:
+                    fail("unexpected save value")
+                for i in range(0, len(parts), 2):
+                    lines.append(f"save {parts[i]} {parts[i + 1]}")
+            else:
+                lines.append('save ""')
+            continue
+        if not value:
+            fail("empty value for current Redis setting: " + key)
+        lines.append(f"{key} {value}")
+    lines.append("requirepass " + new_password)
+    return "\n".join(lines) + "\n"
+
+
+def parse_conf(text: str) -> tuple[dict[str, str], list[str]]:
+    directives: dict[str, str] = {}
+    requirepass: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            fail("malformed staged Redis config line")
+        key, value = parts[0].lower(), parts[1].strip()
+        if key == "requirepass":
+            requirepass.append(value)
+            continue
+        if key not in ALLOWED_DIRECTIVES:
+            fail("unexpected directive in staged Redis config: " + key)
+        if key == "save":
+            if value == '""':
+                directives["save"] = ""
+            else:
+                directives["save"] = (
+                    directives.get("save", "") + " " + value
+                ).strip()
+            continue
+        directives[key] = value
+    return directives, requirepass
+
+
+def read_password(create: bool) -> str:
+    if PASSWORD_FILE.is_symlink():
+        fail("redis_password must not be a symlink")
+    if PASSWORD_FILE.exists():
+        if not PASSWORD_FILE.is_file():
+            fail("redis_password is not a regular file")
+        value = PASSWORD_FILE.read_text(encoding="utf-8").strip()
+    else:
+        value = ""
+    if not value and create:
+        value = secrets.token_hex(48)
+    if not value:
+        fail("redis_password is missing or empty")
+    if not re.fullmatch(r"[0-9a-f]{96}", value):
+        fail("redis_password must be 96 lowercase hex characters")
+    if hashlib.sha256(value.encode("utf-8")).hexdigest().startswith(LEGACY_PREFIX):
+        fail("refusing the exposed legacy Redis credential")
+    return value
+
+
+def atomic_write(path: Path, text: str) -> None:
+    if path.is_symlink():
+        fail(path.name + " must not be a symlink")
+    if path.exists() and not path.is_file():
+        fail(path.name + " is not a regular file")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chown(tmp, 0, 0)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def check_root_0600(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        fail(path.name + " must be a regular file")
+    st = path.stat()
+    if st.st_uid != 0 or st.st_gid != 0 or (st.st_mode & 0o777) != 0o600:
+        fail(path.name + " must be root:root 0600")
+
+
+def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--stage"
+    if mode not in ("--stage", "--verify"):
+        fail("usage: stage-redis-secret.py [--stage|--verify]")
+
+    if SECRETS_DIR.is_symlink():
+        fail("/run/secrets must not be a symlink")
+    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    if not SECRETS_DIR.is_dir():
+        fail("/run/secrets must be a directory")
+    os.chown(SECRETS_DIR, 0, 0)
+    os.chmod(SECRETS_DIR, 0o755)
+
+    state = inspect_state()
+    directives, old_password = parse_current(state)
+    live = live_config(old_password, set(directives))
+    if set(live) != set(directives):
+        fail("CONFIG GET did not return every current Redis setting")
+
+    if mode == "--stage":
+        password = read_password(create=True)
+        atomic_write(PASSWORD_FILE, password + "\n")
+        atomic_write(CONFIG_FILE, render_conf(live, password))
+    check_root_0600(PASSWORD_FILE)
+    check_root_0600(CONFIG_FILE)
+    password = read_password(create=False)
+    staged, requirepass = parse_conf(CONFIG_FILE.read_text(encoding="utf-8"))
+    if len(requirepass) != 1 or not requirepass[0]:
+        fail("redis.conf must contain exactly one non-empty requirepass")
+    if requirepass[0] != password:
+        fail("redis_password and redis.conf requirepass do not match")
+    if staged != live:
+        fail("staged Redis settings do not match the running server")
+    print(f"settings_preserved={len(live)} password_file_consistent=yes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+
+# 3. Stage password + config atomically and verify settings preservation
+#    against the still-running old Redis (old credential stays in memory/stdin).
+python3 /root/stage-redis-secret.py --stage
 ```
 
 The redis entrypoint wrapper validates both files are root-owned regular files
@@ -104,8 +364,13 @@ No secret enters the server argv or environment.
    mandatory. If starting the new Guardian now, confirm it is the new image
    and that the flag file is visible through the read-only mount. If that
    confirmation is not available, keep Guardian stopped through step 7.
-4. **Recreate Redis** with the host secret/config and wrapper
-   (`docker compose ... up -d --force-recreate redis`). Then prove, without
+4. **Verify settings, then recreate Redis** with the host secret/config and
+   wrapper. Immediately before recreating, run
+   `python3 /root/stage-redis-secret.py --verify`; it must print
+   `settings_preserved=<n> password_file_consistent=yes` and exit 0 (a
+   non-zero exit is a stop condition because a live setting or the staged
+   password/config pair drifted). Then
+   `docker compose ... up -d --force-recreate redis`. Prove, without
    printing values:
    - new credential accepted:
      `docker exec sowknow-redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning ping'` → `PONG`;

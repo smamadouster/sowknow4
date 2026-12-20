@@ -24,9 +24,14 @@ Status semantics:
               (file updated ahead of live, or stale; investigate)
   MISSING     key absent/empty, or no password component in REDIS_URL
 
-Exit codes: 0 = every present candidate matches live and the effective
-telegram-bot REDIS_PASSWORD matches live; 1 = mismatch/missing effective
-credential/file; 2 = live reference unavailable.
+Fail-closed rules: REDIS_PASSWORD must be present and MATCH_LIVE in both
+.env and .secrets. REDIS_URL must be present and MATCH_LIVE in .env (the
+seven services using REDIS_URL read that file); if present in .secrets it
+must also MATCH_LIVE. The effective REDIS_URL and effective telegram-bot
+REDIS_PASSWORD must MATCH_LIVE.
+
+Exit codes: 0 = every required candidate is present and matches live;
+1 = mismatch/missing credential/file; 2 = live reference unavailable.
 """
 
 from __future__ import annotations
@@ -126,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-in-both",
         action="store_true",
-        help="fail if REDIS_PASSWORD is absent from either file",
+        help="deprecated compatibility flag; both files always require REDIS_PASSWORD",
     )
     args = parser.parse_args(argv)
 
@@ -170,14 +175,16 @@ def main(argv: list[str] | None = None) -> int:
             status = status_for(candidate_hash, live_hash)
             prefix = f" sha256:{candidate_hash}" if candidate_hash else ""
             print(f"  {key:<15} {status}{prefix}")
-            if candidate_hash and status != "MATCH_LIVE":
-                ok = False
-            if (
-                args.require_in_both
-                and key == BOT_CREDENTIAL_KEY
-                and status == "MISSING"
-            ):
-                ok = False
+            if status != "MATCH_LIVE":
+                # REDIS_PASSWORD is required in both files. REDIS_URL is
+                # required in .env (the 7 services read that file); it is
+                # optional in .secrets, but a present stale row still fails.
+                if (
+                    key == BOT_CREDENTIAL_KEY
+                    or label == "env"
+                    or status == "UPDATED"
+                ):
+                    ok = False
 
     # Effective values for telegram-bot: .secrets overrides .env for duplicate
     # keys, matching Compose env_file ordering (env_file: .env, .secrets).
@@ -206,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     url_status = status_for(effective_url_hash, live_hash)
     url_prefix = f" sha256:{effective_url_hash}" if effective_url_hash else ""
     print(f"effective[env] REDIS_URL {url_status}{url_prefix}")
+    if url_status != "MATCH_LIVE":
+        ok = False
 
     print("RESULT=OK" if ok else "RESULT=FAIL")
     return 0 if ok else 1

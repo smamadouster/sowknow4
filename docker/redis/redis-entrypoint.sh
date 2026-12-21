@@ -46,6 +46,34 @@ check_requirepass() {
     fi
     grep -Eiq '^[[:space:]]*requirepass[[:space:]]+[^[:space:]]' "$SECRET_CONFIG" ||
         fail "redis config missing non-empty requirepass directive"
+
+    # Validate every requirepass value after unquoting and trimming. A
+    # quoted-empty or whitespace-only value is still an empty credential.
+    if ! sed -n 's/^[[:space:]]*requirepass[[:space:]]*//p' "$SECRET_CONFIG" |
+        while IFS= read -r requirepass_value; do
+            requirepass_value=$(
+                printf '%s' "$requirepass_value" |
+                    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+            )
+            case $requirepass_value in
+                \"*\")
+                    requirepass_value=${requirepass_value#\"}
+                    requirepass_value=${requirepass_value%\"}
+                    ;;
+                \'*\')
+                    requirepass_value=${requirepass_value#\'}
+                    requirepass_value=${requirepass_value%\'}
+                    ;;
+            esac
+            requirepass_value=$(
+                printf '%s' "$requirepass_value" |
+                    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+            )
+            [ -n "$requirepass_value" ] || exit 1
+        done
+    then
+        fail "redis config missing non-empty requirepass directive"
+    fi
 }
 
 check_secret_file "$SECRET_PASSWORD"

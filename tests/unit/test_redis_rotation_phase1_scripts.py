@@ -17,6 +17,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / "scripts" / "verify_redis_env.py"
 UNBLOCK = REPO_ROOT / "scripts" / "unblock_pipeline.py"
+WRAPPER = REPO_ROOT / "docker" / "redis" / "redis-entrypoint.sh"
 
 
 def _run_checker(tmp_path: Path, env_text: str, secrets_text: str, live_text: str | None,
@@ -235,3 +236,104 @@ def test_unblock_pipeline_fails_closed_with_empty_password_file(tmp_path):
     )
     assert proc.returncode != 0
     assert "refusing to fall back to a hardcoded credential" in proc.stderr
+
+
+def _prepare_wrapper(tmp_path: Path, config_text: str):
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    password_file = secrets_dir / "redis_password"
+    password_file.write_text("dummy-password-file-value\n", encoding="utf-8")
+    config_file = secrets_dir / "redis.conf"
+    config_file.write_text(config_text, encoding="utf-8")
+    for secret in (password_file, config_file):
+        secret.chmod(0o600)
+    wrapper_text = WRAPPER.read_text(encoding="utf-8")
+    wrapper_text = wrapper_text.replace(
+        "/run/secrets/redis_password", str(password_file)
+    )
+    wrapper_text = wrapper_text.replace(
+        "/run/secrets/redis.conf", str(config_file)
+    )
+    wrapper_text = wrapper_text.replace(
+        "/run/sowknow-redis", str(runtime_dir)
+    )
+    wrapper = tmp_path / "redis-entrypoint.sh"
+    wrapper.write_text(wrapper_text, encoding="utf-8")
+    wrapper.chmod(0o755)
+    stub_dir = tmp_path / "stub-bin"
+    stub_dir.mkdir()
+    marker = tmp_path / "setpriv-invoked"
+    stub = stub_dir / "setpriv"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf "invoked\\n" > "$SETPRIV_STUB_MARKER"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return wrapper, runtime_dir / "redis.conf", marker, stub_dir
+
+
+def _run_wrapper(tmp_path: Path, config_text: str):
+    wrapper, runtime_config, marker, stub_dir = _prepare_wrapper(
+        tmp_path, config_text
+    )
+    env = os.environ.copy()
+    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+    env["SETPRIV_STUB_MARKER"] = str(marker)
+    proc = subprocess.run(
+        ["/bin/sh", str(wrapper)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    return proc, runtime_config, marker
+
+
+@pytest.mark.skipif(
+    os.geteuid() != 0,
+    reason="redis-entrypoint requires starting as root (uid 0)",
+)
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "port 6379\n",
+        "requirepass\n",
+        "requirepass    \n",
+        'requirepass ""\n',
+        "requirepass ''\n",
+        'requirepass "   "\n',
+        "requirepass '   '\n",
+    ],
+)
+def test_wrapper_rejects_missing_or_empty_requirepass(
+    tmp_path: Path, config_text: str
+) -> None:
+    proc, runtime_config, marker = _run_wrapper(tmp_path, config_text)
+    assert proc.returncode != 0
+    assert not runtime_config.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(
+    os.geteuid() != 0,
+    reason="redis-entrypoint requires starting as root (uid 0)",
+)
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "requirepass dummy-unquoted-value\n",
+        'requirepass "dummy-quoted-value"\n',
+    ],
+)
+def test_wrapper_accepts_non_empty_requirepass(
+    tmp_path: Path, config_text: str
+) -> None:
+    proc, runtime_config, marker = _run_wrapper(tmp_path, config_text)
+    assert proc.returncode == 0
+    assert runtime_config.exists()
+    assert (runtime_config.stat().st_mode & 0o777) == 0o600
+    assert marker.exists()

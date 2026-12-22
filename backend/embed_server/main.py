@@ -1,9 +1,9 @@
 """
 Embedding microservice with dynamic batching.
 
-Coalesces concurrent /embed and /embed-query requests into larger batches
-to improve CPU/BLAS utilization. Each request waits up to BATCH_WINDOW_MS
-for additional requests to arrive before the batch is dispatched.
+Coalesces concurrent requests of the same kind into larger encode calls to
+improve CPU/BLAS utilization. Interactive queries (/embed-query) always go
+before passages (/embed): see DynamicBatcher for the rules.
 
 Endpoints
 ---------
@@ -16,6 +16,9 @@ import faulthandler
 import os
 import signal
 import sys
+import traceback
+from collections import deque
+from collections.abc import Callable
 
 faulthandler.enable()
 faulthandler.register(signal.SIGUSR1, all_threads=True)
@@ -63,134 +66,200 @@ else:
 logger = logging.getLogger(__name__)
 
 BATCH_WINDOW_MS = int(os.getenv("EMBED_BATCH_WINDOW_MS", "10"))
-MAX_BATCH_SIZE = int(os.getenv("EMBED_MAX_BATCH_SIZE", "64"))
-MAX_QUEUE_DEPTH = int(os.getenv("EMBED_MAX_QUEUE_DEPTH", "512"))
+MAX_BATCH_SIZE = max(1, int(os.getenv("EMBED_MAX_BATCH_SIZE", "64")))  # texts per encode call
+MAX_QUEUE_DEPTH = int(os.getenv("EMBED_MAX_QUEUE_DEPTH", "512"))  # waiting requests, per kind
 
 
-@dataclass
-class _BatchItem:
-    kind: Literal["passage", "query"]
+@dataclass(eq=False)
+class _Request:
     texts: list[str]
-    future: asyncio.Future = field(default_factory=asyncio.Future)
+    future: asyncio.Future
+    enqueued_at: float
+    taken: int = 0  # texts already handed to an encode call
+    vectors: list[list[float]] = field(default_factory=list)
 
 
 class DynamicBatcher:
-    """Background coroutine that drains a queue and dispatches grouped encode calls."""
+    """Background coroutine that runs one encode call at a time, queries first.
+
+    - Before each call, waiting queries win over waiting passages, however many there
+      are. So a query waits at most for the encode call already running.
+    - An encode call has at most MAX_BATCH_SIZE texts. A bigger request is spread over
+      several calls, and queries are served in between.
+    - Starvation: a query call takes all waiting queries together (up to MAX_BATCH_SIZE),
+      and a passage call runs whenever a call ends with no query waiting. Passages
+      therefore progress unless new queries arrive during every single query call,
+      without exception; no quota protects them from that, since queries come first.
+    - Each kind has its own queue bound, so passages cannot get a query rejected.
+    - Passages wait up to BATCH_WINDOW_MS for others to share their call; queries do
+      not wait, they are coalesced while the previous call runs.
+    """
 
     def __init__(self) -> None:
-        self.queue: asyncio.Queue[_BatchItem] = asyncio.Queue(maxsize=MAX_QUEUE_DEPTH)
+        self._queries: deque[_Request] = deque()
+        self._passages: deque[_Request] = deque()
+        self._arrival = asyncio.Event()
+        self._stopping = False
         self._task: asyncio.Task | None = None
 
+    def queue_depth(self) -> int:
+        """Requests with texts still waiting for an encode call."""
+        return len(self._queries) + len(self._passages)
+
     def start(self) -> None:
+        self._stopping = False
+        self._arrival = asyncio.Event()  # an Event belongs to the loop that first waits on it
         self._task = asyncio.create_task(self._run(), name="embed-batcher")
 
     async def stop(self) -> None:
+        """Stop without waiting for a running encode call; waiting requests get a 503."""
+        self._stopping = True
         if self._task:
             self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._task, return_exceptions=True)
+        self._fail([*self._queries, *self._passages], self._shutdown_error)
+        self._queries.clear()
+        self._passages.clear()
+
+    @staticmethod
+    def _shutdown_error() -> Exception:
+        return HTTPException(status_code=503, detail="embed server shutting down")
+
+    @staticmethod
+    def _fail(requests: list[_Request], error: Callable[[], Exception]) -> None:
+        for request in requests:
+            if not request.future.done():
+                request.future.set_exception(error())
 
     async def submit(
         self, kind: Literal["passage", "query"], texts: list[str]
     ) -> list[list[float]]:
-        if self.queue.qsize() >= MAX_QUEUE_DEPTH:
+        if self._stopping:
+            raise self._shutdown_error()
+        if not texts:
+            return []
+        queue = self._queries if kind == "query" else self._passages
+        if len(queue) >= MAX_QUEUE_DEPTH:
             raise HTTPException(status_code=503, detail="embed queue saturated")
-        item = _BatchItem(kind=kind, texts=texts)
-        await self.queue.put(item)
-        return await item.future
+        loop = asyncio.get_running_loop()
+        request = _Request(texts, loop.create_future(), loop.time())
+        queue.append(request)
+        self._arrival.set()
+        try:
+            return await request.future
+        finally:
+            # Still queued only if cancelled, or failed before its last texts were taken
+            if request in queue:
+                queue.remove(request)
 
     async def _run(self) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            first = await self.queue.get()
-            batch: list[_BatchItem] = [first]
-            deadline = loop.time() + (BATCH_WINDOW_MS / 1000)
+        while not self._stopping:
+            self._arrival.clear()
+            if self._queries:
+                await self._encode(self._queries, is_query=True)
+            elif self._passages:
+                delay = self._window_left()
+                if delay <= 0:
+                    await self._encode(self._passages, is_query=False)
+                else:
+                    await self._wait_arrival(delay)
+            else:
+                await self._wait_arrival(None)
 
-            # Coalesce additional items within the window, up to MAX_BATCH_SIZE texts
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                if sum(len(b.texts) for b in batch) >= MAX_BATCH_SIZE:
-                    break
-                try:
-                    nxt = await asyncio.wait_for(self.queue.get(), timeout=remaining)
-                    batch.append(nxt)
-                except asyncio.TimeoutError:
-                    break
+    async def _wait_arrival(self, timeout: float | None) -> None:
+        try:
+            await asyncio.wait_for(self._arrival.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
 
-            # Passages and queries use different prefixes — dispatch separately
-            passages = [b for b in batch if b.kind == "passage"]
-            queries = [b for b in batch if b.kind == "query"]
-            if passages:
-                await self._dispatch(loop, passages, is_query=False)
-            if queries:
-                await self._dispatch(loop, queries, is_query=True)
+    def _window_left(self) -> float:
+        """Seconds the waiting passages may still wait for company."""
+        if sum(len(r.texts) - r.taken for r in self._passages) >= MAX_BATCH_SIZE:
+            return 0.0
+        oldest = self._passages[0]
+        if oldest.taken:
+            return 0.0
+        return oldest.enqueued_at + BATCH_WINDOW_MS / 1000 - asyncio.get_running_loop().time()
 
-    async def _dispatch(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        items: list[_BatchItem],
-        *,
-        is_query: bool,
-    ) -> None:
-        flat: list[str] = []
-        boundaries: list[tuple[_BatchItem, int, int]] = []
-        for it in items:
-            start = len(flat)
-            flat.extend(it.texts)
-            boundaries.append((it, start, len(flat)))
+    @staticmethod
+    def _take(queue: deque[_Request]) -> list[tuple[_Request, list[str]]]:
+        """Take up to MAX_BATCH_SIZE texts, oldest request first."""
+        parts: list[tuple[_Request, list[str]]] = []
+        room = MAX_BATCH_SIZE
+        while queue and room:
+            request = queue[0]
+            part = [] if request.future.done() else request.texts[request.taken : request.taken + room]
+            request.taken += len(part)
+            room -= len(part)
+            if part:
+                parts.append((request, part))
+            if not part or request.taken == len(request.texts):
+                queue.popleft()
+        return parts
+
+    async def _encode(self, queue: deque[_Request], *, is_query: bool) -> None:
+        """Run one encode call for the texts at the head of *queue*."""
+        parts = self._take(queue)
+        if not parts:
+            return
+        requests = [request for request, _ in parts]
+        flat = [text for _, part in parts for text in part]
+        kind = "query" if is_query else "passage"
+
+        def call() -> list[list[float]]:
+            if is_query:
+                # Inline the prefix here so we can batch many queries in one encode call
+                vectors = svc.model.encode(
+                    [f"query: {t}" for t in flat],
+                    batch_size=len(flat),
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+            else:
+                vectors = svc.encode(texts=flat, batch_size=len(flat))
+            # Normalize to list of lists for JSON serialization regardless of backend
+            if not isinstance(vectors, list):
+                vectors = vectors.tolist()
+            if len(vectors) != len(flat):
+                raise RuntimeError(f"{len(vectors)} vectors for {len(flat)} texts")
+            return vectors
 
         t0 = time.perf_counter()
         try:
-            if is_query:
-                # Inline the prefix here so we can batch many queries in one encode call
-                vectors = await loop.run_in_executor(
-                    None,
-                    lambda: svc.model.encode(
-                        [f"query: {t}" for t in flat],
-                        batch_size=len(flat),
-                        normalize_embeddings=True,
-                        show_progress_bar=False,
-                    ),
-                )
-            else:
-                vectors = await loop.run_in_executor(
-                    None,
-                    lambda: svc.encode(texts=flat, batch_size=len(flat)),
-                )
+            vectors = await asyncio.get_running_loop().run_in_executor(None, call)
+        except asyncio.CancelledError:
+            self._fail(requests, self._shutdown_error)
+            raise
         except Exception as exc:
-            logger.exception(
-                "embed batch failed: items=%d texts=%d kind=%s",
-                len(items),
+            # Neither log nor raise the message itself: it may quote the texts
+            name = type(exc).__name__
+            logger.error(
+                "embed batch failed: items=%d texts=%d kind=%s error=%s\n%s",
+                len(requests),
                 len(flat),
-                "query" if is_query else "passage",
+                kind,
+                name,
+                "".join(traceback.format_tb(exc.__traceback__)),
             )
-            for it, _, _ in boundaries:
-                if not it.future.done():
-                    it.future.set_exception(exc)
+            self._fail(requests, lambda: RuntimeError(f"encode call failed: {name}"))
             return
 
         dt_ms = (time.perf_counter() - t0) * 1000
-
-        # Normalize to list of lists for JSON serialization regardless of backend
-        if not isinstance(vectors, list):
-            vectors = vectors.tolist()
-
         logger.info(
             "embed batch ok: kind=%s items=%d texts=%d dt=%.1fms tput=%.1f/s",
-            "query" if is_query else "passage",
-            len(items),
+            kind,
+            len(requests),
             len(flat),
             dt_ms,
             len(flat) / max(dt_ms / 1000, 1e-6),
         )
 
-        for it, start, end in boundaries:
-            if not it.future.done():
-                it.future.set_result(vectors[start:end])
+        start = 0
+        for request, part in parts:
+            request.vectors.extend(vectors[start : start + len(part)])
+            start += len(part)
+            if len(request.vectors) == len(request.texts) and not request.future.done():
+                request.future.set_result(request.vectors)
 
 
 batcher = DynamicBatcher()
@@ -224,7 +293,7 @@ class EmbedQueryRequest(BaseModel):
 
 @app.get("/health")
 async def health() -> dict:
-    return {**svc.health_check(), "queue_depth": batcher.queue.qsize()}
+    return {**svc.health_check(), "queue_depth": batcher.queue_depth()}
 
 
 @app.post("/embed")

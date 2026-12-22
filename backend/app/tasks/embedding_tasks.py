@@ -8,6 +8,7 @@ Three tasks are provided:
 """
 
 import logging
+import math
 import time
 import uuid
 
@@ -15,6 +16,39 @@ from app.celery_app import celery_app
 from app.tasks.base import store_dlq_on_max_retries
 
 logger = logging.getLogger(__name__)
+
+
+def is_usable_vector(vector) -> bool:
+    """False for a missing, zero or non-finite vector: semantic search would never find it."""
+    return bool(vector) and 0 < math.hypot(*vector) < math.inf
+
+
+def refresh_embedding_flag(db, doc_uuid) -> int:
+    """Set documents.embedding_generated to the truth, commit, return the number of usable vectors.
+
+    The only place that may set the flag to true: the document has at least one chunk
+    and every chunk has a non-null, non-zero vector.
+    """
+    from sqlalchemy import case, func
+
+    from app.models.document import Document, DocumentChunk
+
+    # _run_chunk updates the document row in the transaction that replaces the chunks, so
+    # with this lock the count below sees either all of its work, or none and it clears the flag.
+    db.query(Document.id).filter(Document.id == doc_uuid).with_for_update(key_share=True).first()
+    total, usable = (
+        db.query(
+            func.count(DocumentChunk.id),
+            func.count(case((func.vector_norm(DocumentChunk.embedding_vector) > 0, 1))),
+        )
+        .filter(DocumentChunk.document_id == doc_uuid)
+        .one()
+    )
+    db.query(Document).filter(Document.id == doc_uuid).update(
+        {"embedding_generated": total > 0 and usable == total}, synchronize_session=False
+    )
+    db.commit()
+    return usable
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +198,7 @@ def recompute_embeddings_for_document(self, document_id: str) -> dict:
         )
 
         if not chunks:
+            refresh_embedding_flag(db, doc_uuid)
             return {
                 "document_id": document_id,
                 "chunks_updated": 0,
@@ -181,21 +216,21 @@ def recompute_embeddings_for_document(self, document_id: str) -> dict:
             texts = [c.chunk_text for c in batch]
             try:
                 embeddings = embedding_service.encode(texts=texts, batch_size=8)
-                for i, chunk in enumerate(batch):
-                    chunk.embedding_vector = embeddings[i]
-                    updated += 1
+                if len(embeddings) != len(batch) or not all(map(is_usable_vector, embeddings)):
+                    raise RuntimeError("embed server returned a missing or unusable vector")
+                for chunk, embedding in zip(batch, embeddings, strict=True):
+                    chunk.embedding_vector = embedding
                 db.commit()
+                updated += len(batch)
             except Exception as batch_err:
                 db.rollback()
                 logger.error(
                     f"recompute batch {batch_start}-{batch_start + batch_size} "
-                    f"failed for doc {document_id}: {batch_err}"
+                    f"failed for doc {document_id}: {type(batch_err).__name__}"  # str() may quote vectors
                 )
                 failed += len(batch)
 
-        # Update document flag
-        document.embedding_generated = updated > 0
-        db.commit()
+        refresh_embedding_flag(db, doc_uuid)
 
         duration = round(time.time() - start, 2)
         logger.info(f"recompute_embeddings_for_document {document_id}: {updated} updated, {failed} failed, {duration}s")

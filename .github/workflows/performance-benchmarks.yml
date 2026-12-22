@@ -9,6 +9,9 @@ on:
     # Run nightly at 03:00 UTC to detect performance regressions
     - cron: '0 3 * * *'
 
+permissions:
+  contents: read
+
 jobs:
   benchmark:
     name: Run Performance & Benchmark Tests
@@ -46,7 +49,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
           cache: pip
 
       - name: Install backend dependencies

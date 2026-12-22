@@ -223,10 +223,10 @@ services:
       - OPENBLAS_NUM_THREADS=1
       - VECLIB_MAXIMUM_THREADS=1
       - NUMEXPR_NUM_THREADS=1
-      - EMBED_MAX_BATCH_SIZE=32
-      # 2026-07-28: 64-text coalesced batches spiked the single worker past
-      # its 4GB limit mid-batch (disconnects during backfill). 32 keeps
-      # activation memory well under the cap.
+      # Texts per encode call. A search waits for the call already running, so this
+      # bounds its wait. Measured 2026-12-22 with full-length texts, against the 4GB
+      # limit: 8 peaks at 3.3GB, 32 at 4.1GB, 64 at 4.9GB; 8 was also the fastest.
+      - EMBED_MAX_BATCH_SIZE=8
       - EMBED_BATCH_WINDOW_MS=100
     volumes:
       - ./backend:/app
@@ -269,7 +269,7 @@ services:
       - OPENBLAS_NUM_THREADS=1
       - VECLIB_MAXIMUM_THREADS=1
       - NUMEXPR_NUM_THREADS=1
-      - EMBED_MAX_BATCH_SIZE=64
+      - EMBED_MAX_BATCH_SIZE=8  # see embed-server
       - EMBED_BATCH_WINDOW_MS=100
     volumes:
       - ./backend:/app

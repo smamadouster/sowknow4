@@ -34,6 +34,9 @@
 - [2026-05-18] Search query sanitization (_FILLER_WORDS) must be minimal — stripping common words like "is", "the", "how", "get" destroys semantic search quality for conversational queries. Only strip truly empty conversational words ("please", "show me", "find").
 - [2026-05-18] SSE event parsers must NOT use `continue` after handling one field — a single SSE data line can contain multiple logical fields (stage + intent, results + total_found). Always let all field checks run.
 - [2026-05-18] When two code paths serve the same feature (streaming vs non-streaming search), keep timeouts and behavior aligned. Use shared constants or at minimum document the expected values.
+- [2026-12-22] /run is a tmpfs. Any secret staged under /run/secrets needs a persistent root-only copy plus a tmpfiles.d rule, or the service dies at the next reboot. Refresh the copy on every rotation.
+- [2026-12-22] A new config section is not live until core.py `_init_v2` passes it to the plugin; checkers silently fall back to defaults. Test the wiring, not only the checker.
+- [2026-12-22] To find who restarted a container, query `guardian_heal_audit` first, before suspecting external automation.
 
 ## Decision Log
 

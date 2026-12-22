@@ -3396,6 +3396,56 @@
       "related_bugs": [],
       "occurrences": 1,
       "last_seen": "2026-05-18"
+    },
+    {
+      "id": "bug-208",
+      "timestamp": "2026-12-22",
+      "error_message": "sowknow-redis would not start after a reboot (found by inspection)",
+      "file": "docker/redis/sowknow-redis-secrets.tmpfiles.conf",
+      "root_cause": "Redis secret files were staged only on /run, a tmpfs",
+      "fix": "Root-only copy in /etc/sowknow/secrets restored by systemd-tmpfiles before docker",
+      "tags": [
+        "redis",
+        "secrets",
+        "tmpfs",
+        "reboot"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-209",
+      "timestamp": "2026-12-22",
+      "error_message": "heal_suppressed for nonexistent sowknow-celery-worker",
+      "file": "monitoring/guardian-hc/guardian_hc/core.py",
+      "root_cause": "_init_v2 did not pass the celery and vps_load sections to InfrastructurePlugin, so defaults were used",
+      "fix": "Pass both sections",
+      "tags": [
+        "guardian",
+        "celery",
+        "config"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-210",
+      "timestamp": "2026-12-22",
+      "error_message": "Guardian repeatedly restarts healthy Redis; audit shows success=f and no reason",
+      "file": "monitoring/guardian-hc/guardian_hc/core.py",
+      "root_cause": "One failed TCP probe triggered a restart; **heal overwrote the action, and success/details were never set",
+      "fix": "Three consecutive failures required; audit keeps reason, outcome and probe error",
+      "tags": [
+        "guardian",
+        "redis",
+        "tcp",
+        "audit"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
     }
   ]
 }

@@ -75,13 +75,13 @@ async def test_declared_no_restart_alerts_without_heal(guardian, monkeypatch):
 async def test_declared_with_restart_routes_to_tracked_heal(guardian, monkeypatch):
     healed = []
 
-    async def fake_try_heal(svc, reason, results):
-        healed.append((svc.container, reason))
+    async def fake_try_heal(svc, reason, results, detail=""):
+        healed.append((svc.container, reason, detail))
 
     monkeypatch.setattr(guardian, "_try_heal_container", fake_try_heal)
     results = _results()
     await guardian._handle_memory_critical(_critical("sowknow-redis"), "standard", results)
 
-    assert healed == [("sowknow-redis", "memory_critical")]
+    assert healed == [("sowknow-redis", "memory_critical", "memory 99.9%")]
     assert results["events"] == []
     assert results["failed"] == 0

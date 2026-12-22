@@ -349,6 +349,32 @@ mode 0600, copies `redis.conf` into the private tmpfs `/run/sowknow-redis`
 (mode 0600, redis uid 999 / gid 1000), and drops privileges with `setpriv`.
 No secret enters the server argv or environment.
 
+### Persist the credential across reboots (mandatory)
+
+`/run` is a tmpfs, so both staged files disappear at reboot and the Redis
+entrypoint then refuses to start. A root-only copy in `/etc/sowknow/secrets` is
+restored to `/run/secrets` by systemd-tmpfiles, which runs before
+`docker.service`. The rule never overwrites an existing live file.
+
+Install the rule once, from the repository root:
+
+```sh
+install -o root -g root -m 0644 docker/redis/sowknow-redis-secrets.tmpfiles.conf \
+  /etc/tmpfiles.d/sowknow-redis-secrets.conf
+```
+
+Refresh the copy after **every** rotation, as soon as step 4 has proved the new
+credential. A stale copy would bring the previous credential back at the next
+reboot and lock out every client:
+
+```sh
+install -d -o root -g root -m 0700 /etc/sowknow /etc/sowknow/secrets
+for f in redis_password redis.conf; do
+  install -o root -g root -m 0600 "/run/secrets/$f" "/etc/sowknow/secrets/$f"
+  cmp "/run/secrets/$f" "/etc/sowknow/secrets/$f" && echo "$f persisted"
+done
+```
+
 ## Corrected nine-step sequence
 
 1. **Deploy approved Phase 1 commit + stage `/run/secrets` and the host flag
@@ -477,3 +503,23 @@ No secret enters the server argv or environment.
    rollback rotates to a fresh credential; code rollback must not reintroduce
    `--requirepass` argv, `redis-cli -a`, or the old fallback. If Redis is
    unhealthy, keep the gate ON and roll forward with a new secret.
+
+## Completion record
+
+- **2026-12-21 — rotation executed.** Live credential prefix `4ef11f55`;
+  `7c776372` rejected and never restored. Gate disabled after a 20-minute hold.
+- **"9 clients" (step 6) means 8 + 1:** eight env-credential services were
+  recreated. `guardian-hc` was already the new gated container and holds no
+  Redis env credential, so it was deliberately not recreated.
+- **2026-12-22 — re-verified.** Unauthenticated access gets `NOAUTH`, the live
+  secret gets `PONG`, and the effective `REDIS_PASSWORD` matches live in 8/8
+  containers. `REDIS_URL` matches in 7/7; `telegram-bot` has none by design.
+- **Open: checker `RESULT=FAIL`.** `REDIS_PASSWORD` is `MATCH_LIVE` in both
+  files, but `.env` has no `REDIS_URL`, which `verify_redis_env.py` requires.
+  Compose builds the seven service URLs from `REDIS_PASSWORD`, so the running
+  services are unaffected. Gate 2 is not formally accepted until this is decided.
+- **Reboot persistence was missing** from the original procedure and was added
+  on 2026-12-22. The restore was tested on a scratch path, not by a real reboot.
+- **Restarts after the hold came from Guardian**, per `guardian_heal_audit`, not
+  from external automation. Guardian restarted Redis on one failed TCP probe; it
+  now needs three, and the audit records the reason and the true outcome.

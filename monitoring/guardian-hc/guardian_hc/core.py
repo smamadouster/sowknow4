@@ -73,6 +73,10 @@ TRACKER_STATE_FILE = (
 )
 HEAL_VERIFY_DELAY = 20  # seconds to wait after restart before verifying health
 HEAL_VERIFY_TIMEOUT = 10  # seconds for the verification check itself
+# A TCP service is only declared down after this many consecutive failed
+# probes: a single probe times out during host load/steal spikes.
+TCP_FAILURE_THRESHOLD = 3
+TCP_RETRY_DELAY = 10  # seconds between those probes
 
 
 @dataclass
@@ -569,8 +573,28 @@ class GuardianHC:
             return check.get("healthy", False)
         return status["status"] == "running"
 
+    async def _check_tcp_with_retry(self, svc: ServiceConfig) -> dict:
+        """Probe a TCP service; unhealthy only after consecutive failures."""
+        hc = svc.health_check
+        for attempt in range(1, TCP_FAILURE_THRESHOLD + 1):
+            status = await TcpHealthChecker.check(
+                hc.get("host", "localhost"), hc.get("port", 0)
+            )
+            if status.get("healthy"):
+                break
+            logger.warning(
+                "tcp_probe.failed",
+                service=svc.name,
+                attempt=attempt,
+                threshold=TCP_FAILURE_THRESHOLD,
+                error=status.get("error", ""),
+            )
+            if attempt < TCP_FAILURE_THRESHOLD:
+                await asyncio.sleep(TCP_RETRY_DELAY)
+        return status
+
     async def _try_heal_container(
-        self, svc: ServiceConfig, reason: str, results: dict
+        self, svc: ServiceConfig, reason: str, results: dict, detail: str = ""
     ) -> bool:
         """Attempt container restart with cooldown + post-heal verification."""
         if maintenance_enabled():
@@ -657,10 +681,12 @@ class GuardianHC:
                 tracker.record_attempt(True)
                 self.log_action(
                     {
+                        **heal,
                         "target": svc.name,
                         "action": f"restart_{reason}",
                         "verified": True,
-                        **heal,
+                        "success": True,
+                        "details": detail,
                     }
                 )
                 results["healed"] += 1
@@ -670,10 +696,12 @@ class GuardianHC:
                 tracker.record_attempt(False)
                 self.log_action(
                     {
+                        **heal,
                         "target": svc.name,
                         "action": f"restart_{reason}",
                         "verified": False,
-                        **heal,
+                        "success": False,
+                        "details": f"post-heal verification failed; {detail}",
                     }
                 )
                 results["failed"] += 1
@@ -699,7 +727,15 @@ class GuardianHC:
                 return False
         else:
             tracker.record_attempt(False)
-            self.log_action({"target": svc.name, "action": f"restart_{reason}", **heal})
+            self.log_action(
+                {
+                    **heal,
+                    "target": svc.name,
+                    "action": f"restart_{reason}",
+                    "success": False,
+                    "details": f"{heal.get('error', '')}; {detail}",
+                }
+            )
             results["failed"] += 1
             results["events"].append(
                 AlertEvent(
@@ -744,7 +780,9 @@ class GuardianHC:
         """
         svc = self._find_svc_for_container(ms["container"])
         if svc and svc.auto_heal.get("restart", False):
-            await self._try_heal_container(svc, "memory_critical", results)
+            await self._try_heal_container(
+                svc, "memory_critical", results, f"memory {ms.get('mem_pct')}%"
+            )
             return
         if svc:
             summary = f"{svc.name} memory at {ms.get('mem_pct')}% (auto-heal disabled)"
@@ -796,7 +834,9 @@ class GuardianHC:
             )
 
             if status["status"] != "running" and svc.auto_heal.get("restart", False):
-                await self._try_heal_container(svc, "container_down", results)
+                await self._try_heal_container(
+                    svc, "container_down", results, f"status={status['status']}"
+                )
 
             hc = svc.health_check
             if hc.get("type") == "http" and status["status"] == "running":
@@ -809,21 +849,29 @@ class GuardianHC:
                 if not http_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(svc, "http_unhealthy", results)
+                    await self._try_heal_container(
+                        svc,
+                        "http_unhealthy",
+                        results,
+                        str(
+                            http_status.get("error")
+                            or f"status_code={http_status.get('status_code')}"
+                        ),
+                    )
                 elif http_status.get("healthy"):
                     self._clear_tracker_if_stale(svc.container)
 
             elif hc.get("type") == "tcp" and status["status"] == "running":
-                tcp_status = await TcpHealthChecker.check(
-                    hc.get("host", "localhost"), hc.get("port", 0)
-                )
+                tcp_status = await self._check_tcp_with_retry(svc)
                 results["checks"].append(
                     {"service": svc.name, "type": "tcp", **tcp_status}
                 )
                 if not tcp_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(svc, "tcp_unhealthy", results)
+                    await self._try_heal_container(
+                        svc, "tcp_unhealthy", results, str(tcp_status.get("error", ""))
+                    )
                 elif tcp_status.get("healthy"):
                     self._clear_tracker_if_stale(svc.container)
 
@@ -898,7 +946,12 @@ class GuardianHC:
                         container = cr.get("container", "")
                         svc = self._find_svc_for_container(container)
                         if svc and svc.auto_heal.get("restart", False):
-                            await self._try_heal_container(svc, "celery_down", results)
+                            await self._try_heal_container(
+                                svc,
+                                "celery_down",
+                                results,
+                                f"status={cr.get('status')}",
+                            )
 
             # Network health -- CRITICAL: detect stale nftables + broken connectivity
             net_status = await self.network_checker.check()
@@ -1077,6 +1130,8 @@ class GuardianHC:
                         "disk": v2.disk,
                         "ssl": v2.ssl,
                         "network": v2.network,
+                        "celery": v2.celery,
+                        "vps_load": v2.vps_load,
                         "compose_file": self.config.compose_file,
                     }
                 )

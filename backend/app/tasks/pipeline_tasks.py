@@ -663,7 +663,7 @@ def _run_embed(document_id: str) -> None:
     from app.database import SessionLocal
     from app.models.document import Document, DocumentChunk
     from app.services.embed_client import embedding_service
-    from app.tasks.embedding_tasks import is_usable_vector, refresh_embedding_flag
+    from app.tasks.embedding_tasks import encode_usable, refresh_embedding_flag
 
     doc_uuid = uuid.UUID(document_id) if isinstance(document_id, str) else document_id
 
@@ -751,10 +751,10 @@ def _run_embed(document_id: str) -> None:
                 batch = rows_sorted[i : i + batch_size]
                 texts = [r.chunk_text for r in batch]
                 # HTTP call happens HERE — DB session/connection is NOT held
-                vectors = embedding_service.encode(texts=texts, batch_size=batch_size)
+                vectors = encode_usable(embedding_service, texts, batch_size)
 
                 for r, vec in zip(batch, vectors, strict=True):
-                    if not is_usable_vector(vec):
+                    if vec is None:
                         unusable.append(str(r.id))
                         continue
                     updated = (

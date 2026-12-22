@@ -12,15 +12,21 @@ import time
 import uuid
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import MetaData, create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.models.document import Document, DocumentChunk
+from app.models.pipeline import PipelineStage
 from app.services import embed_client
 from app.tasks import pipeline_tasks
-from app.tasks.embedding_tasks import recompute_embeddings_for_document
+from app.tasks.document_tasks import generate_embeddings
+from app.tasks.embedding_tasks import (
+    generate_embeddings_batch,
+    recompute_embeddings_for_document,
+)
 
 TEST_PG_URL = os.getenv("TEST_PG_URL")
 pytestmark = [
@@ -48,7 +54,7 @@ def pg_url():
             connection.execute(text("CREATE SCHEMA sowknow"))
             # The mapped columns, with production's indexes instead of the models' outdated ones.
             metadata = MetaData()
-            for model in (Document, DocumentChunk):
+            for model in (Document, DocumentChunk, PipelineStage):
                 model.__table__.to_metadata(metadata).indexes.clear()
             metadata.create_all(connection)
             connection.execute(
@@ -199,3 +205,126 @@ def test_marking_waits_for_a_chunk_stage_in_progress(pg, monkeypatch):
     finally:
         rechunk.close()
     assert state(pg) == (False, [None])
+
+
+# --- the real EmbedClient over a fake HTTP transport, and the real stage tasks --------
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """answer(texts) -> httpx.Response; returns the list of requests received."""
+
+    def start(answer):
+        requests = []
+
+        def handler(request):
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy"})
+            requests.append(json.loads(request.content)["texts"])
+            return answer(requests[-1])
+
+        client = embed_client.EmbedClient()
+        client._client = httpx.Client(transport=httpx.MockTransport(handler))
+        client._health_client = client._client
+        monkeypatch.setattr(embed_client, "embedding_service", client)
+        monkeypatch.setattr(embed_client.time, "sleep", lambda seconds: None)
+        return requests
+
+    return start
+
+
+def spoiled_by(bad, how):
+    """A healthy server, except for requests containing a *bad* text."""
+
+    def answer(texts):
+        if not bad & set(texts):
+            return httpx.Response(200, json=[FRESH] * len(texts))
+        vectors = [how.get("vector", FRESH) if t in bad else FRESH for t in texts]
+        if "status" in how:
+            return httpx.Response(how["status"], json={"detail": "x"})
+        if "missing" in how:
+            vectors.pop()
+        return httpx.Response(200, text=json.dumps(vectors))  # NaN is allowed here
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        {"vector": ZERO},
+        {"vector": [float("nan")] * DIM},
+        {"vector": [0.1] * 768},
+        {"vector": None},
+        {"missing": 1},
+        {"status": 500},  # what a server does with NaN, which JSON cannot carry
+    ],
+    ids=["zero", "nan", "dimension", "null", "count", "http500"],
+)
+@pytest.mark.parametrize("bad", [{"t3"}, {f"t{n}" for n in range(2, 12)}])
+def test_bad_chunks_among_good_ones(pg, server, how, bad):
+    document = add_document(pg, [None] * 40, flag=True)
+    requests = server(spoiled_by(bad, how))
+    for _ in range(2):  # doing the stage again changes nothing
+        pipeline_tasks.embed_stage.run(document)
+        flag, norms = state(pg)
+        assert flag is False
+        assert [n is None for n in norms] == [f"t{n}" in bad for n in range(40)]
+        ((status, error),) = execute(
+            pg, "SELECT status::text, pipeline_error FROM sowknow.documents"
+        )
+        assert (status, error) == ("processing", None)
+        stages = execute(pg, "SELECT status::text FROM sowknow.pipeline_stages")
+        assert [s[0].lower() for s in stages] == ["completed"]
+    pipeline_tasks._run_index(document)
+    assert execute(pg, "SELECT status::text FROM sowknow.documents") == [("indexed",)]
+    assert len(requests) < 40 + 12 * len(bad)
+
+    server(spoiled_by(set(), {}))
+    pipeline_tasks.embed_stage.run(document)
+    assert state(pg) == (True, [pytest.approx(1)] * 40)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda texts: httpx.Response(503, json={}),
+        lambda texts: httpx.Response(200, json=[]),
+        lambda texts: httpx.Response(200, json=[ZERO] * len(texts)),
+        lambda texts: httpx.Response(200, json=[[0.1] * 768] * len(texts)),
+    ],
+    ids=["503", "count", "zeros", "dimension"],
+)
+def test_a_server_broken_for_every_text_is_left_to_the_stage_retry(pg, server, answer):
+    document = add_document(pg, [None] * 40)
+    requests = server(answer)
+    with pytest.raises(RuntimeError):
+        pipeline_tasks._run_embed(document)
+    assert state(pg) == (False, [None] * 40)
+    assert len(requests) <= 4
+
+
+@pytest.mark.parametrize(
+    "task", [generate_embeddings_batch, generate_embeddings], ids=["batch", "document"]
+)
+@pytest.mark.parametrize(
+    "how",
+    [{"vector": ZERO}, {"vector": [0.1] * 768}, {"missing": 1}, {"status": 500}],
+    ids=["zero", "dimension", "count", "http500"],
+)
+def test_the_other_writers_store_no_unusable_vector(pg, server, task, how):
+    add_document(pg, [None, GOOD, None])
+    server(spoiled_by({"t1"}, how))
+    ids = execute(pg, "SELECT id FROM sowknow.document_chunks ORDER BY chunk_index")
+    result = task.run([str(i[0]) for i in ids])
+    assert (result["successful"], result["failed"]) == (2, 1)
+    assert [e["chunk_id"] for e in result["errors"]] == [str(ids[1][0])]
+    assert state(pg)[1] == [pytest.approx(1), 0.5, pytest.approx(1)]
+
+
+def test_recompute_loses_only_the_bad_chunk(pg, server):
+    document = add_document(pg, [None] * 10, flag=True)
+    server(spoiled_by({"t1"}, {"status": 500}))
+    result = recompute_embeddings_for_document.run(document)
+    assert (result["chunks_updated"], result["chunks_failed"]) == (9, 1)
+    assert state(pg)[0] is False

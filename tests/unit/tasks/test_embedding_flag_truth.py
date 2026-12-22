@@ -10,6 +10,7 @@ import sys
 import uuid
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
@@ -18,7 +19,11 @@ from sqlalchemy.pool import StaticPool
 from app.models.document import Document, DocumentChunk
 from app.services import embed_client
 from app.tasks import pipeline_tasks
-from app.tasks.embedding_tasks import recompute_embeddings_for_document
+from app.tasks.embedding_tasks import (
+    encode_usable,
+    is_usable_vector,
+    recompute_embeddings_for_document,
+)
 
 DIM = 1024
 GOOD = [0.03125] * DIM
@@ -125,22 +130,26 @@ def use(monkeypatch, service):
 
 @pytest.mark.parametrize("flag_before", [False, True])
 @pytest.mark.parametrize(
-    "service",
+    "service, lost",
     [
-        RefusingService({"t9"}),
-        FakeService({"t9"}),
-        FakeService({"t9"}, [math.nan] * DIM),
+        (RefusingService({"t9"}), range(8, 16)),  # no answer: the whole batch
+        (FakeService({"t9"}), [9]),
+        (FakeService({"t9"}, [math.nan] * DIM), [9]),
+        (FakeService({"t9"}, [0.1] * 768), [9]),
     ],
-    ids=["error", "zero", "nan"],
+    ids=["error", "zero", "nan", "dimension"],
 )
 def test_recompute_with_a_failed_batch_does_not_mark_embedded(
-    db, monkeypatch, flag_before, service
+    db, monkeypatch, flag_before, service, lost
 ):
     use(monkeypatch, service)
     add_document(db, [None] * 16, flag=flag_before)
     result = recompute_embeddings_for_document.run(str(DOC))  # no exception: no retry
-    assert (result["chunks_updated"], result["chunks_failed"]) == (8, 8)
-    assert state(db) == (False, [True] * 8 + [False] * 8)
+    assert (result["chunks_updated"], result["chunks_failed"]) == (
+        16 - len(lost),
+        len(lost),
+    )
+    assert state(db) == (False, [n not in lost for n in range(16)])
 
 
 def test_recompute_short_answer_is_a_failure(db, monkeypatch):
@@ -220,7 +229,7 @@ def test_a_short_answer_leaves_nothing_marked(db, monkeypatch):
     service = use(monkeypatch, FakeService())
     service.encode = lambda texts, batch_size: [GOOD] * (len(texts) - 1)
     add_document(db, [None] * 3)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="wrong number"):
         pipeline_tasks._run_embed(str(DOC))
     assert state(db)[0] is False
 
@@ -280,3 +289,87 @@ def test_embed_stage_without_chunks_is_a_permanent_error(db, monkeypatch):
     with pytest.raises(pipeline_tasks._PermanentPipelineError):
         pipeline_tasks._run_embed(str(DOC))
     assert state(db)[0] is False
+
+
+# --- one unusable text in a batch ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        ZERO,
+        GOOD[:-1],
+        GOOD + [0.1],
+        [math.inf] + GOOD[1:],
+        [None] + GOOD[1:],
+        ["0.1"] + GOOD[1:],
+        [1e39] + GOOD[1:],  # does not fit pgvector's float32
+        [1e-60] * DIM,  # zero as float32
+        0.5,
+        {"detail": "x"},
+    ],
+)
+def test_unusable_vectors(vector):
+    assert not is_usable_vector(vector)
+
+
+def test_usable_vectors():
+    assert is_usable_vector(GOOD)
+    assert is_usable_vector([-1] + [0] * (DIM - 1))
+
+
+class SoftTimeLimit(Exception):
+    pass
+
+
+def http_error(status=500):
+    error = RuntimeError(f"Embed server returned {status}")
+    request = httpx.Request("POST", "http://a")
+    error.__cause__ = httpx.HTTPStatusError(
+        "x", request=request, response=httpx.Response(status, request=request)
+    )
+    return error
+
+
+def test_a_text_is_only_blamed_while_the_server_works():
+    """The server goes down while a batch is being taken apart."""
+    sent = []
+
+    def encode(texts, batch_size):
+        sent.append(texts)
+        if len(sent) == 1 or len(sent) > 3:
+            raise http_error()
+        return [GOOD] * len(texts)
+
+    with pytest.raises(RuntimeError, match="500"):
+        encode_usable(SimpleNamespace(encode=encode), list("abcdefgh"), 8)
+    assert len(sent) <= 7
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("Embed server unreachable: timed out"), SoftTimeLimit()]
+)
+def test_an_outage_or_a_time_limit_is_not_taken_apart(error):
+    sent = []
+
+    def encode(texts, batch_size):
+        sent.append(texts)
+        raise error
+
+    with pytest.raises(type(error)):
+        encode_usable(SimpleNamespace(encode=encode), ["a", "b"], 8)
+    assert len(sent) == 1
+
+
+def test_a_single_blip_costs_nothing():
+    errors = [http_error()]
+
+    def encode(texts, batch_size):
+        if errors:
+            raise errors.pop()
+        return [GOOD] * len(texts)
+
+    service = SimpleNamespace(encode=encode)
+    assert encode_usable(service, ["a", "b"], 8) == [GOOD, GOOD]

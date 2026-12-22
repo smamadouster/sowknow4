@@ -144,6 +144,22 @@ def test_embed_stage(pg, monkeypatch):
     assert state(pg) == (True, [0.5, 1.0, 1.0, 1.0])
 
 
+def test_embed_stage_keeps_a_vector_filled_meanwhile(pg, monkeypatch):
+    """For example by the repair tool."""
+    document = add_document(pg, [None, None])
+
+    def fill(texts):
+        execute(
+            pg,
+            "UPDATE sowknow.document_chunks SET embedding_vector = CAST(:v AS vector) WHERE chunk_index = 0",
+            v=json.dumps(GOOD),
+        )
+
+    use(monkeypatch, hook=fill)
+    pipeline_tasks._run_embed(document)
+    assert state(pg) == (True, [0.5, 1.0])
+
+
 def test_recompute(pg, monkeypatch):
     document = add_document(pg, [GOOD] + [None] * 8, flag=True)
     use(monkeypatch, bad={"t8"})

@@ -759,7 +759,7 @@ def _run_embed(document_id: str) -> None:
                         continue
                     updated = (
                         db.query(DocumentChunk)
-                        .filter(DocumentChunk.id == r.id)
+                        .filter(DocumentChunk.id == r.id, needs_embedding)
                         .update({"embedding_vector": vec}, synchronize_session=False)
                     )
                     if updated:
@@ -767,7 +767,7 @@ def _run_embed(document_id: str) -> None:
                     else:
                         stale_count += 1
                         logger.warning(
-                            "Chunk %s for doc %s disappeared during embedding",
+                            "Chunk %s for doc %s disappeared or was filled during embedding",
                             r.id, document_id,
                         )
 

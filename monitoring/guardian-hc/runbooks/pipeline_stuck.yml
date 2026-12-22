@@ -9,7 +9,7 @@ description: >
   3. DEAD WORKER: the celery-heavy container is not running/healthy,
      so stuck stages will never progress until the worker restarts.
 
-  Resets affected stages to PENDING, restarts the worker only when needed,
+  Resets affected stages to PENDING (the container check restarts a dead worker),
   then verifies the backlog is clearing.
 
 triggers:
@@ -18,7 +18,7 @@ triggers:
 steps:
   # Step 1: Diagnose + heal in one atomic Python script
   - id: diagnose_and_heal
-    name: "Diagnose, heal stuck/ transient-failed stages, restart worker if dead"
+    name: "Diagnose, heal stuck/ transient-failed stages"
     action: exec
     container: sowknow-backend
     command: |
@@ -109,17 +109,10 @@ steps:
           failed_healed = result.rowcount;
           db.commit();
 
-          # ── 6. Restart worker only if it is unhealthy AND we found stuck work ──
+          # ── 6. Never restart the worker from here: that would bypass
+          # Guardian's restart gate. A worker that has exited is restarted by
+          # the container check; worker_state below is reported only.
           restarted = False;
-          if stuck_total > 0 and not worker_healthy:
-              print(f'Restarting celery-heavy (state={worker_state})');
-              r = subprocess.run(
-                  ['docker', 'restart', 'sowknow-celery-heavy'],
-                  capture_output=True, text=True, timeout=60
-              );
-              restarted = r.returncode == 0;
-              if restarted:
-                  import time; time.sleep(10);
 
           summary = {
               'stuck_found': stuck_total,
@@ -209,7 +202,7 @@ steps:
     terminal: true
 
   - id: escalate
-    name: "Escalate: pipeline still stuck after auto-heal and restart"
+    name: "Escalate: pipeline still stuck after auto-heal"
     action: alert
     message: >-
       🔴 *Guardian runbook: pipeline_stuck — ESCALATED*

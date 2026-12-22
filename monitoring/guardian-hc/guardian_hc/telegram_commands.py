@@ -187,8 +187,10 @@ class TelegramCommandHandler:
         for svc in getattr(self._guardian, 'config', None).services or []:
             if svc.name == service:
                 from guardian_hc.healers.container_healer import ContainerHealer
-                healer = ContainerHealer()
+                healer = ContainerHealer(getattr(self._guardian, "restart_gate", None))
                 result = await healer.heal(svc.container)
+                if result.get("blocked"):
+                    return f"⛔ {service} not restarted: {result['error']}"
                 return f"🔧 Force heal {service}: {'success' if result.get('healed') else 'failed'}"
         return f"Unknown service: {service}"
 

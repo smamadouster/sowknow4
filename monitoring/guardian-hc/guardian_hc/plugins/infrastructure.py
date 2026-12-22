@@ -1,7 +1,7 @@
 """InfrastructurePlugin — wraps all v1 checkers and healers in the v2 plugin interface.
 
-Zero behavior change: this plugin delegates every check and heal to the
-existing v1 checker/healer implementations.
+This plugin delegates every check and heal to the existing v1 checker/healer
+implementations. Restarts go through the shared RestartGate.
 """
 
 from __future__ import annotations
@@ -32,8 +32,8 @@ from guardian_hc.checks.resource_hogs import ResourceHogsChecker
 from guardian_hc.healers.container_healer import ContainerHealer
 from guardian_hc.healers.disk_healer import DiskHealer
 from guardian_hc.healers.ssl_healer import SslHealer
-from guardian_hc.healers.memory_healer import MemoryHealer
 from guardian_hc.healers.network_healer import NetworkHealer
+from guardian_hc.restart_gate import DOWN_STATES
 
 
 # ---------------------------------------------------------------------------
@@ -112,9 +112,8 @@ class InfrastructurePlugin(GuardianPlugin):
         self._resource_hogs_checker = ResourceHogsChecker(config.get("resource_hogs"))
 
         # Instantiate healers
-        self._container_healer = ContainerHealer()
+        self._container_healer = ContainerHealer(config.get("restart_gate"))
         self._disk_healer = DiskHealer(config.get("disk"))
-        self._memory_healer = MemoryHealer()
         self._ssl_healer = SslHealer(config.get("ssl"))
         self._network_healer = NetworkHealer(
             {"compose_file": config.get("compose_file", "./docker-compose.yml")}
@@ -201,21 +200,32 @@ class InfrastructurePlugin(GuardianPlugin):
         raw = await self._container_checker.check(svc.container)
         status = raw.get("status", "unknown")
         ok = status == "running"
+        # Only a container that has really stopped is healed. "unknown" means
+        # Docker could not be asked; core alerts when that persists.
+        down = status in DOWN_STATES
+        unknown = status == "unknown"
         return [
             CheckResult(
                 plugin=self.name,
                 module="Infrastructure",
                 check_name=f"container_{svc.name}",
-                status="pass" if ok else "fail",
-                severity=Severity.INFO if ok else Severity.CRITICAL,
-                summary=f"{svc.container} is {status}",
+                status="pass" if ok else "unknown" if unknown else "fail",
+                severity=Severity.INFO
+                if ok
+                else Severity.WARNING
+                if unknown
+                else Severity.CRITICAL,
+                summary=f"{svc.container} is {status}"
+                + (f" ({raw['error']})" if raw.get("error") else ""),
                 details=raw,
-                needs_healing=not ok,
-                heal_hint=f"restart:{svc.container}" if not ok else None,
+                needs_healing=down,
+                heal_hint=f"restart:{svc.container}" if down else None,
             )
         ]
 
     async def _check_api_health(self, svc) -> list[CheckResult]:
+        # Report only. Core owns restarts for HTTP/TCP failures, because only
+        # core requires several consecutive failures over time.
         results: list[CheckResult] = []
         hc = svc.health_check or {}
 
@@ -235,8 +245,8 @@ class InfrastructurePlugin(GuardianPlugin):
                     severity=Severity.INFO if ok else Severity.HIGH,
                     summary=f"HTTP {url}: {'OK' if ok else 'FAILED'} ({raw.get('status_code', 'N/A')})",
                     details=raw,
-                    needs_healing=not ok,
-                    heal_hint=f"restart:{svc.container}" if not ok else None,
+                    needs_healing=False,
+                    heal_hint=None,
                 )
             )
 
@@ -265,8 +275,8 @@ class InfrastructurePlugin(GuardianPlugin):
                     severity=Severity.INFO if ok else Severity.HIGH,
                     summary=f"TCP {host}:{port}: {'OK' if ok else 'FAILED'}",
                     details=raw,
-                    needs_healing=not ok,
-                    heal_hint=f"restart:{svc.container}" if not ok else None,
+                    needs_healing=False,
+                    heal_hint=None,
                 )
             )
 
@@ -342,6 +352,7 @@ class InfrastructurePlugin(GuardianPlugin):
         results: list[CheckResult] = []
         for item in raw_list:
             check_name = item.get("check", "celery_unknown")
+            unknown = item.get("status") == "unknown"
             container = item.get("container", "")
             needs = item.get("needs_healing", False)
             results.append(
@@ -349,12 +360,24 @@ class InfrastructurePlugin(GuardianPlugin):
                     plugin=self.name,
                     module="Infrastructure",
                     check_name=f"celery_{check_name}",
-                    status="fail" if needs else "pass",
-                    severity=Severity.WARNING if needs else Severity.INFO,
-                    summary=f"Celery {check_name}: {'needs attention' if needs else 'OK'}",
+                    status="fail" if needs else "unknown" if unknown else "pass",
+                    severity=Severity.WARNING if needs or unknown else Severity.INFO,
+                    summary=f"Celery {check_name}: "
+                    + (
+                        "needs attention"
+                        if needs
+                        else f"unknown ({item.get('error', '')})"
+                        if unknown
+                        else "OK"
+                    ),
                     details=item,
                     needs_healing=needs,
-                    heal_hint=f"restart:{container}" if needs and container else None,
+                    heal_hint=f"restart:{container}"
+                    if needs
+                    and container
+                    and not item.get("restart_loop")
+                    and item.get("status") in (*DOWN_STATES, "running")
+                    else None,
                 )
             )
         return results
@@ -679,13 +702,17 @@ class InfrastructurePlugin(GuardianPlugin):
         # restart:<container_name>
         if hint.startswith("restart:"):
             container_name = hint[len("restart:") :]
-            raw = await self._container_healer.heal(container_name)
+            raw = await self._container_healer.heal(
+                container_name,
+                only_if_down=result.check_name.startswith("container_"),
+            )
             return HealResult(
                 plugin=self.name,
                 target=container_name,
                 action="container_restart",
                 success=raw.get("healed", False),
                 details=raw.get("action", raw.get("error", "")),
+                blocked=raw.get("blocked", ""),
             )
 
         # disk_cleanup

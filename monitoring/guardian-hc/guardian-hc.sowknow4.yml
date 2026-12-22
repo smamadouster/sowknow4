@@ -216,6 +216,10 @@ vps_load:
   # condition has been sustained this long — steal/load flaps every patrol on
   # this shared VPS and generated open+resolved incidents all day.
   sustain_seconds: 600
+  # While the 1- or 5-minute load is above this, Guardian does not restart a
+  # container that is still running: failed probes are expected then, so it only
+  # alerts. A container that has exited is restarted at any load. 8 = CPU count.
+  restart_load_limit: 8
 
 # Docker network health -- detects stale nftables rules from dead bridges
 network:

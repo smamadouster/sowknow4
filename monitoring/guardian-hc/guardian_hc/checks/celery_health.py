@@ -10,6 +10,7 @@ Checks:
 import asyncio
 import json
 import httpx
+from guardian_hc.probe_errors import describe_exc
 from guardian_hc.redis_auth import redis_cli_argv
 
 
@@ -19,14 +20,18 @@ class CeleryHealthChecker:
         self.redis_host = c.get("redis_host", "redis")
         self.redis_port = c.get("redis_port", 6379)
         self.max_queue_depth = c.get("max_queue_depth", 100)
-        self.worker_container = c.get("worker_container", "sowknow-celery-worker")
+        # No default: the old one named a container that does not exist, and
+        # Guardian tried to restart it 861 times (2026-12-22).
+        self.worker_container = c.get("worker_container", "")
         self.beat_container = c.get("beat_container", "sowknow-celery-beat")
 
     async def check(self) -> list[dict]:
         results = []
 
         # Check worker container health via Docker API
-        results.append(await self._check_container(self.worker_container, "celery-worker"))
+        if self.worker_container:
+            results.append(await self._check_container(
+                self.worker_container, self.worker_container.removeprefix("sowknow-")))
         results.append(await self._check_container(self.beat_container, "celery-beat"))
 
         # Check queue depth via Redis
@@ -39,8 +44,9 @@ class CeleryHealthChecker:
             transport = httpx.AsyncHTTPTransport(uds="/var/run/docker.sock")
             async with httpx.AsyncClient(transport=transport, base_url="http://docker", timeout=5) as client:
                 resp = await client.get("/containers/json?all=true")
+                resp.raise_for_status()
                 for c in resp.json():
-                    if any(container_name in n for n in c.get("Names", [])):
+                    if any(n.lstrip("/") == container_name for n in c.get("Names", [])):
                         state = c.get("State", "unknown")
                         status = c.get("Status", "")
                         is_healthy = state == "running" and "unhealthy" not in status.lower()
@@ -63,8 +69,8 @@ class CeleryHealthChecker:
             return {
                 "check": f"celery_{label}",
                 "container": container_name,
-                "status": "error",
-                "error": str(e)[:200],
+                "status": "unknown",
+                "error": describe_exc(e),
                 "needs_healing": False,
             }
 
@@ -122,4 +128,4 @@ class CeleryHealthChecker:
                 "pipeline_stalled": pipeline_stalled,
             }
         except Exception as e:
-            return {"check": "celery_queue", "error": str(e)[:200], "needs_healing": False}
+            return {"check": "celery_queue", "error": describe_exc(e), "needs_healing": False}

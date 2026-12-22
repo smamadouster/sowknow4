@@ -1,5 +1,7 @@
 import asyncio
 
+from guardian_hc.probe_errors import describe_exc, is_name_resolution_error
+
 
 class TcpHealthChecker:
     @staticmethod
@@ -10,4 +12,5 @@ class TcpHealthChecker:
             await writer.wait_closed()
             return {"healthy": True, "host": host, "port": port}
         except Exception as e:
-            return {"healthy": False, "host": host, "port": port, "error": str(e)[:200]}
+            return {"healthy": False, "host": host, "port": port, "error": describe_exc(e),
+                    "probe_error": is_name_resolution_error(e)}

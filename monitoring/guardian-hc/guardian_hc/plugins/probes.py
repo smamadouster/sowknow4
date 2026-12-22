@@ -13,6 +13,7 @@ import structlog
 
 from guardian_hc.alerts import _resolve_env
 from guardian_hc.healers.container_healer import ContainerHealer
+from guardian_hc.probe_errors import describe_exc, docker_exec_failed
 from guardian_hc.redis_auth import redis_cli_argv
 from guardian_hc.plugin import (
     CheckContext,
@@ -56,6 +57,7 @@ class ProbesPlugin(GuardianPlugin):
     HEAL_AFTER_CONSECUTIVE_FAILURES = 2
 
     def __init__(self, config: dict) -> None:
+        self._restart_gate = config.get("restart_gate")
         self._backend_url: str = config.get("backend_url", "http://localhost:8000")
         self._redis_host: str = config.get("redis_host", "localhost")
         self._redis_port: int = int(config.get("redis_port", 6379))
@@ -144,7 +146,7 @@ class ProbesPlugin(GuardianPlugin):
             return None
 
         if hint == "restart_backend":
-            healer = ContainerHealer()
+            healer = ContainerHealer(self._restart_gate)
             out = await healer.heal("sowknow-backend")
             return HealResult(
                 plugin=self.name,
@@ -152,6 +154,7 @@ class ProbesPlugin(GuardianPlugin):
                 action="restart_backend",
                 success=out.get("healed", False),
                 details=str(out),
+                blocked=out.get("blocked", ""),
             )
 
         if hint == "redis_memory_purge":
@@ -159,7 +162,7 @@ class ProbesPlugin(GuardianPlugin):
 
         if hint and hint.startswith("restart:"):
             container = hint.split(":", 1)[1]
-            healer = ContainerHealer()
+            healer = ContainerHealer(self._restart_gate)
             out = await healer.heal(container)
             return HealResult(
                 plugin=self.name,
@@ -167,6 +170,7 @@ class ProbesPlugin(GuardianPlugin):
                 action="restart_container",
                 success=out.get("healed", False),
                 details=str(out),
+                blocked=out.get("blocked", ""),
             )
 
         if hint == "kill_pg_idle":
@@ -237,6 +241,18 @@ class ProbesPlugin(GuardianPlugin):
             heal_hint="restart:sowknow-backend" if may_heal else None,
         )
 
+    def _probe_unknown(self, check_name: str, module: str, reason: str) -> CheckResult:
+        """The probe itself could not run: no verdict, so never a heal."""
+        return CheckResult(
+            plugin=self.name,
+            module=module,
+            check_name=check_name,
+            status="unknown",
+            severity=Severity.WARNING,
+            summary=f"{check_name} probe could not run: {reason}",
+            needs_healing=False,
+        )
+
     def _redis_cli_cmd(self, *args: str) -> list[str]:
         """Build a secret-free redis-cli docker exec command (auth via container secret file)."""
         return redis_cli_argv(*args)
@@ -262,6 +278,10 @@ class ProbesPlugin(GuardianPlugin):
                         details={"stdout": ping_proc.stdout[:200],
                                  "hint": "Ensure /run/secrets/redis_password is mounted read-only in sowknow-redis and matches requirepass"},
                         needs_healing=False,
+                    )
+                if docker_exec_failed(ping_proc):
+                    return self._probe_unknown(
+                        "redis_deep", "Storage Layer", ping_proc.stderr.strip()[:200]
                     )
                 return CheckResult(
                     plugin=self.name,
@@ -313,16 +333,7 @@ class ProbesPlugin(GuardianPlugin):
                 details=details,
             )
         except Exception as exc:
-            return CheckResult(
-                plugin=self.name,
-                module="Storage Layer",
-                check_name="redis_deep",
-                status="fail",
-                severity=Severity.CRITICAL,
-                summary=f"Redis deep check failed: {exc!s:.200}",
-                needs_healing=True,
-                heal_hint="restart:sowknow-redis",
-            )
+            return self._probe_unknown("redis_deep", "Storage Layer", describe_exc(exc))
 
     async def _check_postgres_deep(self, ctx: CheckContext) -> CheckResult:
         """Deep Postgres health: connections, idle-in-transaction, deadlocks."""
@@ -517,6 +528,11 @@ class ProbesPlugin(GuardianPlugin):
                     summary="Celery task completed successfully",
                 )
 
+            if docker_exec_failed(submit):
+                return self._probe_unknown(
+                    "celery_completion", "Document Pipeline", submit.stderr.strip()[:200]
+                )
+
             # Classify failure: probe config error vs actual Celery failure.
             # Import/syntax errors mean the probe itself is broken — restarting
             # Celery won't help and would just cause unnecessary churn.
@@ -552,15 +568,8 @@ class ProbesPlugin(GuardianPlugin):
                 heal_hint="restart:sowknow-celery-light",
             )
         except Exception as exc:
-            return CheckResult(
-                plugin=self.name,
-                module="Document Pipeline",
-                check_name="celery_completion",
-                status="fail",
-                severity=Severity.CRITICAL,
-                summary=f"Celery completion check failed: {exc!s:.200}",
-                needs_healing=True,
-                heal_hint="restart:sowknow-celery-light",
+            return self._probe_unknown(
+                "celery_completion", "Document Pipeline", describe_exc(exc)
             )
 
     async def _check_pipeline(self, ctx: CheckContext) -> CheckResult:
@@ -1066,39 +1075,28 @@ class ProbesPlugin(GuardianPlugin):
             )
 
     async def _heal_embed_cascade(self) -> HealResult:
-        """Purge the flooded pipeline.embed queue, then restart embed-server."""
-        try:
-            # 1. Purge the queue so the restart isn't immediately drowned
-            purge_proc = subprocess.run(
+        """Restart embed-server, purging the flooded queue only if that is allowed.
+
+        The purge loses queued work, so it runs inside the granted restart: a
+        refused restart leaves the queue alone.
+        """
+        async def purge() -> str:
+            proc = subprocess.run(
                 self._redis_cli_cmd("LTRIM", "pipeline.embed", "1", "0"),
                 capture_output=True, text=True, timeout=15,
             )
-            purge_ok = purge_proc.returncode == 0
+            return "" if proc.returncode == 0 else f"queue purge failed: {proc.stderr.strip()[:200]}"
 
-            # 2. Restart embed-server to clear stuck threads
-            healer = ContainerHealer()
-            out = await healer.heal("sowknow-embed-server")
-            restart_ok = out.get("healed", False)
-
-            return HealResult(
-                plugin=self.name,
-                target="sowknow-embed-server",
-                action="embed_cascade_purge_and_restart",
-                success=purge_ok and restart_ok,
-                details=(
-                    f"purge_ok={purge_ok}, restart_ok={restart_ok}, "
-                    f"purge_out={purge_proc.stdout.strip()[:200]}, "
-                    f"restart_out={str(out)[:200]}"
-                ),
-            )
-        except Exception as exc:
-            return HealResult(
-                plugin=self.name,
-                target="sowknow-embed-server",
-                action="embed_cascade_purge_and_restart",
-                success=False,
-                details=str(exc)[:200],
-            )
+        healer = ContainerHealer(self._restart_gate)
+        out = await healer.heal("sowknow-embed-server", before_restart=purge)
+        return HealResult(
+            plugin=self.name,
+            target="sowknow-embed-server",
+            action="embed_cascade_purge_and_restart",
+            success=out.get("healed", False),
+            details=out.get("action") or out.get("error", ""),
+            blocked=out.get("blocked", ""),
+        )
 
 
 # ------------------------------------------------------------------

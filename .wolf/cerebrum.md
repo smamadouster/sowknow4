@@ -37,6 +37,7 @@
 - [2026-12-22] /run is a tmpfs. Any secret staged under /run/secrets needs a persistent root-only copy plus a tmpfiles.d rule, or the service dies at the next reboot. Refresh the copy on every rotation.
 - [2026-12-22] A new config section is not live until core.py `_init_v2` passes it to the plugin; checkers silently fall back to defaults. Test the wiring, not only the checker.
 - [2026-12-22] To find who restarted a container, query `guardian_heal_audit` first, before suspecting external automation.
+- [2026-12-22] One asyncpg connection runs one operation at a time. Never share a raw connection between concurrent asyncio tasks: serialise it or use a pool.
 
 ## Decision Log
 

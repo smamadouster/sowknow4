@@ -3476,6 +3476,25 @@
       "related_bugs": [],
       "occurrences": 1,
       "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-213",
+      "timestamp": "2026-12-22",
+      "error_message": "trends.write.error: cannot perform operation: another operation is in progress",
+      "file": "monitoring/guardian-hc/guardian_hc/db.py",
+      "root_cause": "Concurrent patrols shared one asyncpg connection, which allows one operation at a time; failed heal audit writes were swallowed silently",
+      "fix": "Queue operations on the connection, lock reconnects, 30s command timeout, log failed audit writes",
+      "tags": [
+        "guardian",
+        "asyncpg",
+        "concurrency",
+        "audit"
+      ],
+      "related_bugs": [
+        "bug-210"
+      ],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
     }
   ]
 }

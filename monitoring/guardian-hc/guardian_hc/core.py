@@ -261,8 +261,14 @@ class GuardianHC:
                 success=bool(action.get("success", False)),
                 details=str(action.get("details", "")),
             )
-        except Exception:
-            pass  # audit is best-effort
+        except Exception as e:
+            # Best-effort: never break healing, but never lose a record silently.
+            logger.warning(
+                "heal_audit.write_failed",
+                target=str(action.get("target", "")),
+                action=str(action.get("action", "")),
+                error=str(e)[:200],
+            )
 
     def get_history(self, limit: int = 50) -> list[dict]:
         return self._history[-limit:]

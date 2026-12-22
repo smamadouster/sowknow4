@@ -513,6 +513,7 @@ def generate_embeddings(self, chunk_ids: list) -> dict:
     from app.database import SessionLocal
     from app.models.document import DocumentChunk
     from app.services.embed_client import embedding_service
+    from app.tasks.embedding_tasks import encode_usable
 
     db = SessionLocal()
     try:
@@ -528,21 +529,20 @@ def generate_embeddings(self, chunk_ids: list) -> dict:
 
         chunk_texts = [chunk.chunk_text for chunk in chunks]
 
-        embeddings = embedding_service.encode(
-            texts=chunk_texts,
-            batch_size=8,
-            show_progress=False,
-        )
+        embeddings = encode_usable(embedding_service, chunk_texts, batch_size=8)
 
         success_count = 0
         failed_count = 0
         errors = []
 
         for i, chunk in enumerate(chunks):
+            if embeddings[i] is None:
+                failed_count += 1
+                errors.append({"chunk_id": str(chunk.id), "error": "no usable vector"})
+                continue
             try:
-                if i < len(embeddings):
-                    chunk.embedding_vector = embeddings[i]
-                    success_count += 1
+                chunk.embedding_vector = embeddings[i]
+                success_count += 1
             except Exception as chunk_err:
                 failed_count += 1
                 errors.append({"chunk_id": str(chunk.id), "error": str(chunk_err)})

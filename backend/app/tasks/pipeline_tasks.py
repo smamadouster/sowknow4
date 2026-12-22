@@ -614,6 +614,11 @@ def _run_chunk(document_id: str) -> None:
 
         # Delete existing chunks to allow re-runs
         db.query(DocumentChunk).filter(DocumentChunk.document_id == doc_uuid).delete()
+        # The new chunks have no vector. A direct UPDATE, because assigning False to an
+        # attribute loaded as False writes nothing, even if a worker has set it meanwhile.
+        db.query(Document).filter(Document.id == doc_uuid).update(
+            {"embedding_generated": False}, synchronize_session=False
+        )
 
         for chunk_data in chunks:
             # Defensive: strip NUL bytes that PostgreSQL rejects
@@ -642,15 +647,23 @@ CHUNK_COUNT_MAX = int(os.getenv("CHUNK_COUNT_MAX", "75000"))
 
 
 def _run_embed(document_id: str) -> None:
-    """Load chunks and generate embeddings until ALL chunks are embedded.
+    """Load chunks and generate embeddings for every chunk without a usable vector.
+
+    A chunk for which the server returns no usable vector is tried twice, then left
+    without one: the document goes on through the pipeline, as it is still searchable by
+    its other chunks and by keyword, but embedding_generated stays false. If no chunk of
+    the document has a usable vector the server is to blame: raise, for the stage retry.
 
     Opens a DB session only around active DB work, never during the slow
     HTTP calls to the embed-server.  This prevents exhausting the sync
     connection pool when multiple large-document embed tasks run concurrently.
     """
+    from sqlalchemy import func, or_
+
     from app.database import SessionLocal
     from app.models.document import Document, DocumentChunk
     from app.services.embed_client import embedding_service
+    from app.tasks.embedding_tasks import encode_usable, refresh_embedding_flag
 
     doc_uuid = uuid.UUID(document_id) if isinstance(document_id, str) else document_id
 
@@ -692,6 +705,14 @@ def _run_embed(document_id: str) -> None:
 
     batch_size = int(os.getenv("EMBED_BATCH_SIZE", "32"))
     total_embedded = 0
+    # Windows advance by chunk_index, or a chunk that cannot be embedded would be fetched
+    # forever. Passes are repeated only while they achieve something.
+    last_index = -1
+    progress = False
+    needs_embedding = or_(
+        DocumentChunk.embedding_vector.is_(None),
+        func.vector_norm(DocumentChunk.embedding_vector) == 0,
+    )
 
     while True:
         # --- Per-window session: fetch IDs/texts, embed, update by ID ---
@@ -705,7 +726,8 @@ def _run_embed(document_id: str) -> None:
                 db.query(DocumentChunk.id, DocumentChunk.chunk_index, DocumentChunk.chunk_text)
                 .filter(
                     DocumentChunk.document_id == doc_uuid,
-                    DocumentChunk.embedding_vector.is_(None),
+                    needs_embedding,
+                    DocumentChunk.chunk_index > last_index,
                 )
                 .order_by(DocumentChunk.chunk_index)
                 .limit(EMBED_CHUNK_CAP)
@@ -713,23 +735,31 @@ def _run_embed(document_id: str) -> None:
             )
 
             if not rows:
-                break  # All chunks embedded
+                if not progress:
+                    break  # All chunks embedded, or the remaining ones cannot be
+                last_index, progress = -1, False
+                continue
+            last_index = rows[-1].chunk_index
 
             # Sort by ascending text length so short chunks are batched together.
             rows_sorted = sorted(rows, key=lambda r: len(r.chunk_text or ""))
             embedded_this_window = 0
             stale_count = 0
+            unusable = []
 
             for i in range(0, len(rows_sorted), batch_size):
                 batch = rows_sorted[i : i + batch_size]
                 texts = [r.chunk_text for r in batch]
                 # HTTP call happens HERE — DB session/connection is NOT held
-                vectors = embedding_service.encode(texts=texts, batch_size=batch_size)
+                vectors = encode_usable(embedding_service, texts, batch_size)
 
-                for r, vec in zip(batch, vectors, strict=False):
+                for r, vec in zip(batch, vectors, strict=True):
+                    if vec is None:
+                        unusable.append(str(r.id))
+                        continue
                     updated = (
                         db.query(DocumentChunk)
-                        .filter(DocumentChunk.id == r.id)
+                        .filter(DocumentChunk.id == r.id, needs_embedding)
                         .update({"embedding_vector": vec}, synchronize_session=False)
                     )
                     if updated:
@@ -737,12 +767,15 @@ def _run_embed(document_id: str) -> None:
                     else:
                         stale_count += 1
                         logger.warning(
-                            "Chunk %s for doc %s disappeared during embedding",
+                            "Chunk %s for doc %s disappeared or was filled during embedding",
                             r.id, document_id,
                         )
 
             db.commit()
             total_embedded += embedded_this_window
+            progress = progress or embedded_this_window + stale_count > 0
+            if unusable:
+                logger.warning("No usable vector for chunks of doc %s: %s", document_id, ", ".join(unusable))
             logger.info(
                 "Embedded %d/%d chunks for doc %s (window=%d, stale=%d)",
                 total_embedded,
@@ -754,16 +787,15 @@ def _run_embed(document_id: str) -> None:
         finally:
             db.close()
 
-    # --- Finalize: mark document as embedded ---
+    # --- Finalize: mark document as embedded, if it is ---
     db = SessionLocal()
     try:
-        doc = db.query(Document).filter(Document.id == doc_uuid).first()
-        if doc:
-            doc.embedding_generated = True
-            db.commit()
-            logger.info("All chunks embedded for doc %s", document_id)
+        usable = refresh_embedding_flag(db, doc_uuid)
     finally:
         db.close()
+    if last_index >= 0 and usable == 0:
+        # Chunks were pending in the last pass and got nothing
+        raise RuntimeError("Embed server returned no usable vector for any chunk")
 
 
 def _run_index(document_id: str) -> None:

@@ -8,6 +8,7 @@ Three tasks are provided:
 """
 
 import logging
+import math
 import time
 import uuid
 
@@ -15,6 +16,89 @@ from app.celery_app import celery_app
 from app.tasks.base import store_dlq_on_max_retries
 
 logger = logging.getLogger(__name__)
+
+
+_PROBE_TEXT = "embedding probe"  # neutral: an embed server that cannot embed it is broken
+
+
+def is_usable_vector(vector) -> bool:
+    """True if pgvector can store *vector* and semantic search can find it."""
+    from app.services.embed_client import EMBEDDING_DIM
+
+    try:
+        # Stored as float32: a tiny vector would become zero, a huge one is an error.
+        # NaN fails the comparison.
+        return len(vector) == EMBEDDING_DIM and 1e-6 < math.hypot(*vector) <= 3.4e38
+    except TypeError:
+        return False
+
+
+def encode_usable(service, texts: list[str], batch_size: int) -> list:
+    """Embed *texts*; the result has None in place of every vector that must not be stored.
+
+    One text can spoil the answer for its whole batch (HTTP error, wrong count). Then the
+    texts are sent one by one, and a text gets None if it fails alone while the server
+    still embeds a neutral text. Raises when the server is unreachable or broken: the
+    retry of the calling task applies.
+    """
+    import httpx
+
+    def ask(batch: list[str]) -> list:
+        vectors = service.encode(texts=batch, batch_size=batch_size)
+        if not isinstance(vectors, list) or len(vectors) != len(batch):
+            raise _WrongCount("Embed server returned a wrong number of vectors")
+        return [vector if is_usable_vector(vector) else None for vector in vectors]
+
+    def answered(exc: RuntimeError) -> bool:
+        # Not a timeout or a lost connection: those say nothing about the texts
+        return isinstance(exc, _WrongCount) or isinstance(exc.__cause__, httpx.HTTPStatusError)
+
+    try:
+        return ask(texts)
+    except RuntimeError as exc:
+        if not answered(exc):
+            raise
+    result = []
+    for text in texts:
+        try:
+            result += ask([text])
+        except RuntimeError as exc:
+            if not answered(exc) or ask([_PROBE_TEXT]) == [None]:
+                raise
+            result.append(None)
+    return result
+
+
+class _WrongCount(RuntimeError):
+    """The embed server answered with more or fewer vectors than texts."""
+
+
+def refresh_embedding_flag(db, doc_uuid) -> int:
+    """Set documents.embedding_generated to the truth, commit, return the number of usable vectors.
+
+    The only place that may set the flag to true: the document has at least one chunk
+    and every chunk has a non-null, non-zero vector.
+    """
+    from sqlalchemy import case, func
+
+    from app.models.document import Document, DocumentChunk
+
+    # _run_chunk updates the document row in the transaction that replaces the chunks, so
+    # with this lock the count below sees either all of its work, or none and it clears the flag.
+    db.query(Document.id).filter(Document.id == doc_uuid).with_for_update(key_share=True).first()
+    total, usable = (
+        db.query(
+            func.count(DocumentChunk.id),
+            func.count(case((func.vector_norm(DocumentChunk.embedding_vector) > 0, 1))),
+        )
+        .filter(DocumentChunk.document_id == doc_uuid)
+        .one()
+    )
+    db.query(Document).filter(Document.id == doc_uuid).update(
+        {"embedding_generated": total > 0 and usable == total}, synchronize_session=False
+    )
+    db.commit()
+    return usable
 
 
 # ---------------------------------------------------------------------------
@@ -75,13 +159,17 @@ def generate_embeddings_batch(
             }
 
         texts = [c.chunk_text for c in chunks]
-        embeddings = embedding_service.encode(texts=texts, batch_size=8)
+        embeddings = encode_usable(embedding_service, texts, batch_size=8)
 
         success_count = 0
         failed_count = 0
         errors: list = []
 
         for i, chunk in enumerate(chunks):
+            if embeddings[i] is None:
+                failed_count += 1
+                errors.append({"chunk_id": str(chunk.id), "error": "no usable vector"})
+                continue
             try:
                 chunk.embedding_vector = embeddings[i]
                 meta = chunk.document_metadata or {}
@@ -164,6 +252,7 @@ def recompute_embeddings_for_document(self, document_id: str) -> dict:
         )
 
         if not chunks:
+            refresh_embedding_flag(db, doc_uuid)
             return {
                 "document_id": document_id,
                 "chunks_updated": 0,
@@ -180,22 +269,22 @@ def recompute_embeddings_for_document(self, document_id: str) -> dict:
             batch = chunks[batch_start : batch_start + batch_size]
             texts = [c.chunk_text for c in batch]
             try:
-                embeddings = embedding_service.encode(texts=texts, batch_size=8)
-                for i, chunk in enumerate(batch):
-                    chunk.embedding_vector = embeddings[i]
-                    updated += 1
+                embeddings = encode_usable(embedding_service, texts, batch_size=8)
+                for chunk, embedding in zip(batch, embeddings, strict=True):
+                    if embedding is not None:
+                        chunk.embedding_vector = embedding
                 db.commit()
+                failed += embeddings.count(None)
+                updated += len(batch) - embeddings.count(None)
             except Exception as batch_err:
                 db.rollback()
                 logger.error(
                     f"recompute batch {batch_start}-{batch_start + batch_size} "
-                    f"failed for doc {document_id}: {batch_err}"
+                    f"failed for doc {document_id}: {type(batch_err).__name__}"  # str() may quote vectors
                 )
                 failed += len(batch)
 
-        # Update document flag
-        document.embedding_generated = updated > 0
-        db.commit()
+        refresh_embedding_flag(db, doc_uuid)
 
         duration = round(time.time() - start, 2)
         logger.info(f"recompute_embeddings_for_document {document_id}: {updated} updated, {failed} failed, {duration}s")

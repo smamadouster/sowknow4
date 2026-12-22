@@ -272,6 +272,16 @@ class IncidentCorrelator:
         resolved_keys = []
         for root_service, incident in self.active_incidents.items():
             if root_service not in current_root_services:
+                members = [incident.root_cause, *incident.related_events]
+                not_seen_healthy = any(
+                    e.service in results.get("pending", ())
+                    # Critical patrols do not read memory.
+                    or (level == "critical" and e.check_type == "memory_critical")
+                    for e in members
+                )
+                if not_seen_healthy or root_service in results.get("pending", ()):
+                    incident.last_seen_at = datetime.now(timezone.utc)
+                    continue
                 incident.status = "resolved"
                 incident.resolved_at = datetime.now(timezone.utc)
                 msg = self._format_resolved(incident)

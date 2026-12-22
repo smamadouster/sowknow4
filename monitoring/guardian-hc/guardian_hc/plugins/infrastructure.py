@@ -717,7 +717,11 @@ class InfrastructurePlugin(GuardianPlugin):
 
         # disk_cleanup
         if hint == "disk_cleanup":
-            raw = await self._disk_healer.heal()
+            gate = self._config.get("restart_gate")
+            if gate is None or await gate.may_prune_containers():
+                raw = await self._disk_healer.heal()
+            else:
+                raw = await self._disk_healer.heal_keeping_containers()
             return HealResult(
                 plugin=self.name,
                 target="disk",

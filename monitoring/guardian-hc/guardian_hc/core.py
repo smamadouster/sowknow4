@@ -106,8 +106,9 @@ class RestartTracker:
 
     def can_restart(self) -> tuple[bool, str]:
         now = datetime.now(timezone.utc)
-        if now < self.suppressed_until:
-            remaining = int((self.suppressed_until - now).total_seconds())
+        remaining = int((self.suppressed_until - now).total_seconds())
+        # Longer than any suppression: the clock was set back, so it has expired.
+        if 0 <= remaining <= RESTART_COOLDOWN_MAX and now < self.suppressed_until:
             return False, (
                 f"Restart suppressed: {self.attempts} attempts in "
                 f"{int((now - self.last_attempt).total_seconds()) + remaining}s. "
@@ -921,8 +922,9 @@ class GuardianHC:
         """Record one HTTP failure; True once enough of them span enough time."""
         now = datetime.now(timezone.utc)
         count, since = self._http_failures.get(container, (0, now))
-        if self._get_tracker(container).last_restart > since:
-            count, since = 0, now  # restarted meanwhile: start counting again
+        restarted = since < self._get_tracker(container).last_restart <= now
+        if restarted or since > now:  # since > now: the clock was set back
+            count, since = 0, now
         count += 1
         self._http_failures[container] = (count, since)
         elapsed = int((now - since).total_seconds())
@@ -999,6 +1001,10 @@ class GuardianHC:
         }
 
         unknown: list[str] = []  # checks that repeatedly could not run
+        # Incidents that must stay open: "recovered" needs a service seen healthy
+        # in this patrol, not merely the absence of a new alert.
+        pending = {svc.container: svc.name for svc in self.config.services}
+        any_unknown = False
 
         for svc in self.config.services:
             status = await self.container_checker.check(svc.container)
@@ -1008,6 +1014,7 @@ class GuardianHC:
 
             state = status["status"]
             if state == "unknown":
+                any_unknown = True
                 reason = status.get("error") or "Docker reported no state"
                 if self._note_unknown(svc.name, "container", reason):
                     unknown.append(f"{svc.name} container: {reason}")
@@ -1017,9 +1024,10 @@ class GuardianHC:
             if state in DOWN_STATES:
                 self._http_failures.pop(svc.container, None)
                 if svc.auto_heal.get("restart", False):
-                    await self._try_heal_container(
+                    if await self._try_heal_container(
                         svc, "container_down", results, f"status={state}"
-                    )
+                    ):
+                        pending.pop(svc.container, None)
             elif state != "running":
                 # not_found, paused, restarting, removing: a restart cannot help
                 self._add_event(
@@ -1033,6 +1041,9 @@ class GuardianHC:
                 )
 
             hc = svc.health_check
+            if state == "running" and hc.get("type") not in ("http", "tcp"):
+                pending.pop(svc.container, None)
+
             if hc.get("type") == "http" and status["status"] == "running":
                 http_status = await HttpHealthChecker.check(
                     hc.get("url", ""), timeout=hc.get("timeout", 10)
@@ -1045,11 +1056,13 @@ class GuardianHC:
                     or f"status_code={http_status.get('status_code')}"
                 )
                 if http_status.get("probe_error"):
+                    any_unknown = True
                     if self._note_unknown(svc.name, "http", reason):
                         unknown.append(f"{svc.name} http: {reason}")
                     continue
                 self._unknown_streaks.pop(f"{svc.name}/http", None)
                 if http_status.get("healthy"):
+                    pending.pop(svc.container, None)
                     self._http_failures.pop(svc.container, None)
                     self._clear_tracker_if_stale(svc.container)
                 elif svc.auto_heal.get("restart", False):
@@ -1057,10 +1070,10 @@ class GuardianHC:
                     logger.warning(
                         "http_probe.failed", service=svc.name, streak=streak, error=reason
                     )
-                    if due:
-                        await self._try_heal_container(
-                            svc, "http_unhealthy", results, f"{reason}; {streak}"
-                        )
+                    if due and await self._try_heal_container(
+                        svc, "http_unhealthy", results, f"{reason}; {streak}"
+                    ):
+                        pending.pop(svc.container, None)
 
             elif hc.get("type") == "tcp" and status["status"] == "running":
                 tcp_status = await self._check_tcp_with_retry(svc)
@@ -1068,6 +1081,7 @@ class GuardianHC:
                     {"service": svc.name, "type": "tcp", **tcp_status}
                 )
                 if tcp_status.get("probe_error"):
+                    any_unknown = True
                     reason = str(tcp_status.get("error", ""))
                     if self._note_unknown(svc.name, "tcp", reason):
                         unknown.append(f"{svc.name} tcp: {reason}")
@@ -1076,12 +1090,17 @@ class GuardianHC:
                 if not tcp_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(
+                    if await self._try_heal_container(
                         svc, "tcp_unhealthy", results, str(tcp_status.get("error", ""))
-                    )
+                    ):
+                        pending.pop(svc.container, None)
                 elif tcp_status.get("healthy"):
+                    pending.pop(svc.container, None)
                     self._clear_tracker_if_stale(svc.container)
 
+        results["pending"] = set(pending.values())
+        if any_unknown:
+            results["pending"].add("guardian-checks")
         if unknown:
             self._add_event(
                 results,
@@ -1096,7 +1115,10 @@ class GuardianHC:
             disk_status = await self.disk_checker.check()
             results["checks"].append({"type": "disk", **disk_status})
             if disk_status.get("needs_healing"):
-                heal = await self.disk_healer.heal()
+                if await self.restart_gate.may_prune_containers():
+                    heal = await self.disk_healer.heal()
+                else:
+                    heal = await self.disk_healer.heal_keeping_containers()
                 self.log_action({"target": "disk", **heal})
                 if heal.get("healed"):
                     results["healed"] += 1

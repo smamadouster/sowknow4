@@ -20,7 +20,8 @@ services:
       port: 5432
     # P0 incident 2026-07-28: NEVER auto-restart Postgres. A slow query is not a
     # dead database — restarting kills every in-flight search connection and was
-    # the direct cause of the search outage (100 restarts/day). Alert only.
+    # the direct cause of the search outage (100 restarts/day). Guardian alerts when the
+    # container stops; it raises no alert when only the TCP check fails.
     auto_heal:
       restart: false
 
@@ -45,7 +46,8 @@ services:
     # lookups intermittently fail (sentinel.stale_data "Temporary failure in
     # name resolution"), producing false-negative health checks — with
     # rebuild_on_failure it was REPLACING the backend every 2-3 minutes,
-    # killing every in-flight search. Alert only; heal manually.
+    # killing every in-flight search. Heal manually. Guardian alerts when the
+    # container stops; it raises no alert when only the HTTP check fails.
     auto_heal:
       restart: false
       rebuild_on_failure: false

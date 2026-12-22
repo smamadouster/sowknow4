@@ -114,12 +114,33 @@ class RunbookEngine:
             try:
                 with open(path) as f:
                     rb = yaml.safe_load(f)
+                self._gate_legacy_purge(rb)
                 name = rb.get("name", path.stem)
                 self._runbooks[name] = rb
                 count += 1
             except Exception as e:
                 logger.error("runbooks.load_failed", path=str(path), error=str(e)[:200])
         logger.info("runbooks.loaded", count=count, dir=runbooks_dir)
+
+    @staticmethod
+    def _gate_legacy_purge(rb: dict) -> None:
+        """Move a queue purge that leads to a restart into that restart.
+
+        Runbooks are mounted from the checkout and may be older than this image:
+        they purged in a step of its own, even if the restart was then refused.
+        """
+        steps = rb.get("steps", [])
+        restarts = {s["id"]: s for s in steps if s.get("action") == "restart_container"}
+        for purge in [s for s in steps if "LTRIM" in str(s.get("command", ""))]:
+            restart = restarts.get(purge.get("on_success"))
+            if restart is None or "before_restart" in restart:
+                continue
+            restart["before_restart"] = purge
+            steps.remove(purge)
+            for step in steps:
+                for key in ("on_success", "on_failure"):
+                    if step.get(key) == purge["id"]:
+                        step[key] = restart["id"]
 
     @property
     def loaded(self) -> list[str]:
@@ -288,7 +309,7 @@ class RunbookEngine:
         prepare = step.get("before_restart")
 
         async def before_restart() -> str:
-            result = await self._exec({"id": f"{step['id']}.before_restart", **prepare}, ctx)
+            result = await self._exec({**prepare, "id": f"{step['id']}.before_restart"}, ctx)
             return "" if result.success else f"before_restart failed: {result.output}"
 
         out = await healer.heal(container, before_restart=before_restart if prepare else None)

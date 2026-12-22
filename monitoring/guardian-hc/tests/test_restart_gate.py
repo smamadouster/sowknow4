@@ -9,6 +9,7 @@ Docker API and count the restart requests that reach it.
 """
 
 import asyncio
+import json
 import re
 import socket
 from datetime import datetime as real_datetime, timedelta, timezone
@@ -752,3 +753,214 @@ def test_production_restart_policy():
         "sowknow-celery-entities", "sowknow-celery-heavy", "sowknow-celery-light",
         "sowknow-embed-server", "sowknow-frontend", "sowknow-redis",
         "sowknow-rerank-server", "sowknow-telegram-bot"]
+
+
+# --- disk cleanup must not delete a configured service's container ------------
+
+def _full_disk(guardian, monkeypatch):
+    """Real DiskHealer, no log deletion; both callers see a full disk."""
+    status = {"usage_pct": 90, "severity": "critical", "needs_healing": True}
+    process = SimpleNamespace(communicate=AsyncMock(return_value=(b"", b"")))
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", AsyncMock(return_value=process))
+    guardian.disk_checker.check = AsyncMock(return_value=status)
+
+
+async def _clean_via_core(guardian):
+    guardian.memory_checker.check = AsyncMock(return_value=[])
+    guardian.celery_checker.check = AsyncMock(return_value=[])
+    await guardian.run_check_cycle("standard")
+
+
+async def _clean_via_plugin(guardian):
+    await guardian.run_plugin_heals([_fail("infrastructure", "disk_usage", "disk_cleanup")])
+
+
+@pytest.mark.parametrize("clean", [_clean_via_core, _clean_via_plugin])
+@pytest.mark.parametrize("state,pruned", [
+    ("running", True), ("exited", False), ("dead", False), ("created", False),
+    ("restarting", False), ("missing", False), ("docker_down", False)])
+async def test_containers_are_pruned_only_while_every_service_runs(
+        guardian, docker, monkeypatch, clean, state, pruned):
+    _full_disk(guardian, monkeypatch)
+    docker.states["sowknow-postgres"] = state  # a never-restart service counts too
+    if state == "missing":
+        del docker.states["sowknow-postgres"]
+    listing = docker.handle
+
+    async def handle(request):
+        docker.posts.append(request.url.path)
+        if request.url.path == "/containers/prune":
+            # closes the gap between the check and the prune
+            assert "com.docker.compose.project" in json.loads(request.url.params["filters"])["label!"]
+        if state == "docker_down" and request.url.path == "/containers/json":
+            raise httpx.ReadTimeout("")
+        return await listing(request)
+    docker.posts = []
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *a, **k: httpx.MockTransport(handle))
+    await clean(guardian)
+    assert ("/containers/prune" in docker.posts) is pruned
+    assert "/images/prune" in docker.posts and "/build/prune" in docker.posts
+
+
+# --- "recovered" needs a positive observation ---------------------------------
+
+@pytest.fixture
+def incidents(guardian, monkeypatch, tmp_path):
+    from guardian_hc import correlator
+    monkeypatch.setattr(correlator, "STATE_FILE", str(tmp_path / "incidents.json"))
+    monkeypatch.setattr(correlator, "JSONL_FILE", str(tmp_path / "incidents.jsonl"))
+    guardian.correlator.alert_manager = guardian.alert_manager
+
+    async def patrol(level="critical"):
+        """One core round; returns the alerts it sent."""
+        guardian.alert_manager.send.reset_mock()
+        await guardian.correlator.process(await guardian.run_check_cycle(level))
+        return [c.args[0] for c in guardian.alert_manager.send.await_args_list]
+    return patrol
+
+
+def _resolved(messages):
+    return [m for m in messages if "RESOLVED" in m]
+
+
+async def test_unknown_state_keeps_an_incident_open_until_seen_healthy(guardian, docker, clock, incidents):
+    docker.restart_code = 500
+    docker.states["sowknow-celery-beat"] = "exited"
+    assert "INCIDENT OPEN" in (await incidents())[0]
+    docker.error = httpx.ReadTimeout("")
+    for _ in range(4):
+        clock.advance(120)
+        assert not _resolved(await incidents())
+        assert "celery-beat" in guardian.correlator.active_incidents
+    docker.error = None
+    docker.states["sowknow-celery-beat"] = "running"
+    assert len(_resolved(await incidents())) == 2  # celery-beat and the failing checks
+    assert guardian.correlator.active_incidents == {}
+
+
+async def test_http_incident_survives_a_useless_restart(guardian, docker, clock, monkeypatch, incidents):
+    _http_only(monkeypatch, "rerank-server", HTTP_DOWN)
+    for _ in range(12):
+        assert not _resolved(await incidents())
+        clock.advance(120)
+    assert "sowknow-rerank-server" in docker.restarts
+    _http(monkeypatch, UP)
+    assert len(_resolved(await incidents())) == 1
+
+
+async def test_dns_failure_keeps_an_http_incident_open(guardian, docker, clock, monkeypatch, incidents):
+    _http_only(monkeypatch, "rerank-server", HTTP_DOWN)
+    docker.restart_code = 500
+    for _ in range(4):
+        await incidents()
+        clock.advance(120)
+    assert "rerank-server" in guardian.correlator.active_incidents
+    _http_only(monkeypatch, "rerank-server", {**HTTP_DOWN, "probe_error": True})
+    assert not _resolved(await incidents())
+
+
+async def test_successful_restart_resolves_in_the_same_patrol(guardian, docker, clock, incidents):
+    docker.restart_code = 500
+    docker.states["sowknow-celery-beat"] = "exited"
+    await incidents()
+    clock.advance(601)
+    docker.restart_code = 204
+    assert len(_resolved(await incidents())) == 1
+
+
+async def test_dependent_that_is_unknown_is_not_reported_back_online(guardian, docker, clock, monkeypatch, incidents):
+    docker.restart_code = 500
+    docker.states.update({"sowknow-redis": "exited", "sowknow-celery-light": "exited"})
+    await incidents()
+    assert "redis" in guardian.correlator.active_incidents
+    docker.states["sowknow-redis"] = "running"
+    check = guardian.container_checker.check
+
+    async def light_unknown(name):
+        return {"status": "unknown", "error": "ReadTimeout"} if name == "sowknow-celery-light" else await check(name)
+    guardian.container_checker.check = light_unknown
+    assert not _resolved(await incidents())
+
+
+async def test_critical_patrol_does_not_resolve_a_memory_incident(guardian, load, incidents):
+    """Critical patrols do not read memory, so they cannot see it recover."""
+    load["load"] = 25.0
+    guardian.celery_checker.check = AsyncMock(return_value=[])
+    guardian.disk_checker.check = AsyncMock(return_value={})
+    guardian.network_checker.check = AsyncMock(return_value={})
+    guardian.vps_load_checker.check = AsyncMock(return_value=[])
+    guardian.memory_checker.check = AsyncMock(return_value=[
+        {"container": "sowknow-redis", "mem_pct": 95.0, "needs_healing": True}])
+    await incidents("standard")
+    assert not _resolved(await incidents("critical"))
+    guardian.memory_checker.check = AsyncMock(return_value=[])
+    assert len(_resolved(await incidents("standard"))) == 1
+
+
+# --- a clock that is set back -------------------------------------------------
+
+async def test_clock_set_back_a_day_does_not_block_an_exited_container(guardian, docker, clock):
+    await _via_core(guardian, "sowknow-redis")
+    clock.advance(-86400)
+    docker.states["sowknow-redis"] = "exited"
+    await guardian.run_check_cycle("critical")
+    assert docker.restarts == ["sowknow-redis"] * 2
+
+
+async def test_small_clock_correction_does_not_skip_the_cooldown(guardian, docker, clock):
+    await _via_core(guardian, "sowknow-redis")
+    clock.advance(-2)
+    await _via_probes(guardian, "sowknow-redis")
+    assert docker.restarts == ["sowknow-redis"]
+    clock.advance(603)
+    await _via_probes(guardian, "sowknow-redis")
+    assert docker.restarts == ["sowknow-redis"] * 2
+
+
+async def test_clock_set_back_does_not_extend_suppression(guardian, docker, clock):
+    tracker = guardian._get_tracker("sowknow-redis")
+    for _ in range(core.RESTART_MAX_ATTEMPTS + 10):
+        tracker.record_attempt(False)
+    assert tracker.can_restart()[0] is False  # the longest real suppression holds
+    clock.advance(-86400)
+    assert tracker.can_restart()[0] is True
+
+
+async def test_clock_set_back_does_not_block_http_restarts(guardian, docker, clock, monkeypatch):
+    await _via_core(guardian, "sowknow-embed-server")
+    _http_only(monkeypatch, "embed-server", HTTP_DOWN)
+    await guardian.run_check_cycle("critical")
+    clock.advance(-86400)
+    for _ in range(4):
+        await guardian.run_check_cycle("critical")
+        clock.advance(120)
+    assert docker.restarts == ["sowknow-embed-server"] * 2
+
+
+# --- runbooks older than the image --------------------------------------------
+
+OLD_CASCADE = """
+name: embed_cascade
+triggers: [{check_name: embed_server_cascade}]
+steps:
+  - {id: check, action: exec, container: sowknow-redis, command: LLEN, on_success: purge, on_failure: escalate}
+  - {id: purge, action: exec, container: sowknow-redis, command: LTRIM pipeline.embed 1 0,
+     on_success: restart, on_failure: escalate}
+  - {id: restart, action: restart_container, container: sowknow-embed-server,
+     on_success: resolved, on_failure: escalate}
+  - {id: resolved, action: resolved, terminal: true}
+  - {id: escalate, action: alert, message: failed, terminal: true}
+"""
+
+
+@pytest.mark.parametrize("current_load,expected", [
+    (25.0, []), (1.0, ["purge", "sowknow-embed-server"])])
+async def test_old_runbook_purges_only_inside_a_granted_restart(
+        guardian, docker, load, monkeypatch, tmp_path, current_load, expected):
+    from guardian_hc.runbooks import RunbookEngine
+    (tmp_path / "embed_cascade.yml").write_text(OLD_CASCADE)
+    guardian._runbook_engine = RunbookEngine(str(tmp_path), guardian)
+    log = _exec_log(monkeypatch, docker)
+    load["load"] = current_load
+    await _cascade(guardian, "embed_server_cascade", "runbook")
+    assert log == expected

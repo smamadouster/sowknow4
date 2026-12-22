@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 
+from guardian_hc.checks.containers import ContainerChecker
+
 # States in which a container has really stopped and a restart can help.
 # paused / restarting / removing are deliberate or already handled by Docker.
 DOWN_STATES = ("exited", "dead", "created")
@@ -35,6 +37,16 @@ def blocked(code: str, message: str) -> dict:
 class RestartGate:
     def __init__(self, guardian):
         self._guardian = guardian
+
+    async def may_prune_containers(self) -> bool:
+        """False while any configured service is not running, or unknown.
+
+        Pruning deletes stopped containers, and a deleted one cannot be
+        restarted, for example once its cooldown is over.
+        """
+        return await ContainerChecker().all_running(
+            [svc.container for svc in self._guardian.config.services]
+        )
 
     def policy(self, container: str) -> dict | None:
         """Refusal based on configuration alone, or None when restarts are allowed."""
@@ -75,7 +87,9 @@ class RestartGate:
             return blocked("suppressed", message)
         now = datetime.now(timezone.utc)
         elapsed = (now - tracker.last_restart).total_seconds()
-        if elapsed < RESTART_MIN_INTERVAL:
+        # A restart time far in the future means the clock was set back: it counts
+        # as expired. A small step back (time sync) must not skip the cooldown.
+        if -RESTART_MIN_INTERVAL <= elapsed < RESTART_MIN_INTERVAL:
             return blocked(
                 "cooldown",
                 f"{container} was restarted {int(elapsed)}s ago "

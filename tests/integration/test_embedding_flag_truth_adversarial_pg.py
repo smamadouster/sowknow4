@@ -10,6 +10,7 @@ import random
 import sys
 import threading
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -268,20 +269,69 @@ def test_a_flag_is_never_true_over_a_random_history(pg, servers):
         assert flag_of(pg, document) == all(norms(pg))
 
 
-@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadError])
-def test_a_chunk_that_drops_the_connection_costs_only_itself(pg, servers, error):
-    """V3: one permanently bad chunk, whose symptom is not an HTTP status but a lost connection."""
+def dropping(error):
+    """Servers that embed everything, except that a batch with chunk t3 gets no answer at all."""
+    requests = []
 
     def answer(host, texts):
+        requests.append(texts)
         if "t3" in texts:
-            raise error("connection lost")
+            raise error("no answer")
         return httpx.Response(200, json=[FRESH] * len(texts))
 
+    return answer, requests
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout]
+)
+def test_a_chunk_that_gets_no_answer_fails_the_stage_visibly(pg, servers, error):
+    """Ruling on FLAG-01: a dropped connection or a timeout is not isolated. The real stage
+    task gives up after bounded retries: document in error, flag false, nothing stored.
+    """
+    answer, requests = dropping(error)
     servers(answer)
     document, _ = add_document(pg, [(f"t{n}", None) for n in range(10)])
-    try:
-        pipeline_tasks._run_embed(str(document))
-    except RuntimeError:
-        pass  # what counts is what the document is left with
+    pipeline_tasks.embed_stage.apply(args=[str(document)])
+    # At most 6 runs of the stage, each at most 3 tries on 2 servers
+    assert 1 < len(requests) <= 36
+    assert norms(pg) == [None] * 10
+    assert flag_of(pg, document) is False
+    stage = execute(
+        pg, "SELECT status::text, error_message FROM sowknow.pipeline_stages"
+    )
+    assert [row.status.lower() for row in stage] == ["failed"]
+    assert stage[0].error_message
+    row = execute(pg, "SELECT status::text, pipeline_error FROM sowknow.documents")[0]
+    assert row.status.lower() == "error" and row.pipeline_error
+
+
+def test_the_repair_tool_fills_the_others_afterwards(pg, servers, capsys, monkeypatch):
+    """Second half of the ruling; runs only where the audited repair tool is present."""
+    schema = Path(__file__).parents[2] / "sql" / "repair_audit_schema.sql"
+    if not schema.exists():
+        pytest.skip("needs the repair tool with its audit tables")
+    from app.services import embedding_repair
+
+    statements = [
+        line for line in schema.read_text().splitlines() if not line.startswith("\\")
+    ]
+    with pg.connect() as connection:
+        connection.connection.cursor().execute("\n".join(statements))
+    monkeypatch.setattr(
+        sys.modules["app.database"], "sync_engine", create_engine(pg.url), raising=False
+    )
+    monkeypatch.setattr(embedding_repair.time, "sleep", lambda seconds: None)
+    answer, _ = dropping(httpx.ReadError)
+    servers(answer)
+    document, ids = add_document(pg, [(f"t{n}", None) for n in range(10)])
+    pipeline_tasks.embed_stage.apply(args=[str(document)])
+    assert norms(pg) == [None] * 10
+    capsys.readouterr()
+    code = embedding_repair.main(["repair", "--apply", "--sleep", "0"])
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (code, summary["repaired"], summary["failed"]) == (1, 9, 1)
     assert [n is None for n in norms(pg)] == [n == 3 for n in range(10)]
+    failed = execute(pg, "SELECT chunk_id, reason FROM sowknow.repair_failure")
+    assert [tuple(row) for row in failed] == [(ids[3], "connection_lost")]
     assert flag_of(pg, document) is False

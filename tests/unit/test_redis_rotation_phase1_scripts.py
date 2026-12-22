@@ -72,18 +72,44 @@ def test_checker_passes_only_when_all_present_rows_match_live(tmp_path):
     _assert_hash_only(proc.stdout, "dummy-new-value-222")
 
 
-def test_checker_fails_when_redis_url_missing_from_env(tmp_path):
+def test_checker_accepts_unset_redis_url(tmp_path):
+    """Compose builds REDIS_URL from REDIS_PASSWORD, so neither file needs it."""
     proc = _run_checker(
         tmp_path,
         "REDIS_PASSWORD=dummy-new-value-222\n",
-        "REDIS_PASSWORD=dummy-new-value-222\n"
-        "REDIS_URL=redis://:dummy-new-value-222@redis:6379/0\n",
+        "REDIS_PASSWORD=dummy-new-value-222\n",
+        "dummy-new-value-222\n",
+    )
+    assert proc.returncode == 0
+    assert re.search(r"REDIS_URL\s+NOT_SET", proc.stdout)
+    assert "RESULT=OK" in proc.stdout
+    _assert_hash_only(proc.stdout, "dummy-new-value-222")
+
+
+@pytest.mark.parametrize("bad_url", [
+    "REDIS_URL=redis://:dummy-old-value-111@redis:6379/0\n",  # stale
+    "REDIS_URL=redis://redis:6379/0\n",  # no credential
+    "REDIS_URL=\n",  # empty
+])
+@pytest.mark.parametrize("in_secrets", [False, True])
+def test_checker_rejects_bad_redis_url_when_set(tmp_path, bad_url, in_secrets):
+    password = "REDIS_PASSWORD=dummy-new-value-222\n"
+    proc = _run_checker(
+        tmp_path,
+        password + ("" if in_secrets else bad_url),
+        password + (bad_url if in_secrets else ""),
         "dummy-new-value-222\n",
     )
     assert proc.returncode == 1
-    assert re.search(r"REDIS_URL\s+MISSING", proc.stdout)
     assert "RESULT=FAIL" in proc.stdout
-    _assert_hash_only(proc.stdout, "dummy-new-value-222")
+
+
+def test_compose_derives_every_redis_url_from_redis_password():
+    """The premise that makes REDIS_URL optional in the env files."""
+    text = (REPO_ROOT / "docker-compose.production.yml").read_text(encoding="utf-8")
+    urls = re.findall(r"^\s*-?\s*REDIS_URL\s*[=:]\s*(.+)$", text, re.M)
+    assert len(urls) == 7
+    assert all("${REDIS_PASSWORD" in url for url in urls)
 
 
 @pytest.mark.parametrize(
@@ -140,7 +166,7 @@ def test_checker_allows_missing_redis_url_in_secrets_when_env_matches(tmp_path):
         "dummy-new-value-222\n",
     )
     assert proc.returncode == 0
-    assert re.search(r"REDIS_URL\s+MISSING", proc.stdout)
+    assert re.search(r"REDIS_URL\s+NOT_SET", proc.stdout)
     assert "effective[env] REDIS_URL MATCH_LIVE" in proc.stdout
     assert "RESULT=OK" in proc.stdout
     _assert_hash_only(proc.stdout, "dummy-new-value-222")

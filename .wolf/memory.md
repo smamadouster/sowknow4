@@ -1592,4 +1592,4 @@
 
 **Lessons recorded:** (1) Guardian healing code needs live-fire testing — three separate probe layers were dead while reporting healthy. (2) Env vars in .env do NOT reach containers unless compose wires them — the crypto key gap was a wiring gap, not a missing key. (3) Always diff live config against repo with exact file pairs before deploying — glob diffs lie. (4) Test artifacts and requeues verified against live DB before/after every phase.
 
-| 2026-12-22 | R1 Phase 2 follow-up: Redis secret reboot persistence, Guardian heal accuracy | core.py, test_heal_accuracy.py, tmpfiles conf, rotation runbook | tests pass; checker RESULT=FAIL left open for a decision |
+| 2026-12-22 | R1 Phase 2 follow-up: Redis secret reboot persistence, Guardian heal accuracy | core.py, test_heal_accuracy.py, tmpfiles conf, rotation runbook | tests pass; checker rule then corrected, RESULT=OK, Gate 2 accepted |

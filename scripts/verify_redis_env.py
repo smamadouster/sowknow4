@@ -22,13 +22,15 @@ Status semantics:
               Redis password's prefix
   UPDATED     present in the file but differs from the live Redis password
               (file updated ahead of live, or stale; investigate)
-  MISSING     key absent/empty, or no password component in REDIS_URL
+  MISSING     REDIS_PASSWORD absent/empty, or REDIS_URL set without a
+              password component
+  NOT_SET     REDIS_URL absent from the file (allowed)
 
 Fail-closed rules: REDIS_PASSWORD must be present and MATCH_LIVE in both
-.env and .secrets. REDIS_URL must be present and MATCH_LIVE in .env (the
-seven services using REDIS_URL read that file); if present in .secrets it
-must also MATCH_LIVE. The effective REDIS_URL and effective telegram-bot
-REDIS_PASSWORD must MATCH_LIVE.
+.env and .secrets. REDIS_URL is optional: docker-compose.production.yml builds
+it from REDIS_PASSWORD for the seven services that use it. If either file does
+set REDIS_URL, it must MATCH_LIVE. The effective telegram-bot REDIS_PASSWORD
+must MATCH_LIVE.
 
 Exit codes: 0 = every required candidate is present and matches live;
 1 = mismatch/missing credential/file; 2 = live reference unavailable.
@@ -162,9 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"file={secrets_path} MISSING (file not found)")
         ok = False
 
-    for label, path, values, exists in (
-        ("env", env_path, env_values, env_exists),
-        ("secrets", secrets_path, secrets_values, secrets_exists),
+    for path, values, exists in (
+        (env_path, env_values, env_exists),
+        (secrets_path, secrets_values, secrets_exists),
     ):
         if not exists:
             continue
@@ -173,18 +175,12 @@ def main(argv: list[str] | None = None) -> int:
         for key in REDIS_KEYS:
             candidate_hash = candidates[key]
             status = status_for(candidate_hash, live_hash)
+            if key == "REDIS_URL" and key not in values:
+                status = "NOT_SET"
             prefix = f" sha256:{candidate_hash}" if candidate_hash else ""
             print(f"  {key:<15} {status}{prefix}")
-            if status != "MATCH_LIVE":
-                # REDIS_PASSWORD is required in both files. REDIS_URL is
-                # required in .env (the 7 services read that file); it is
-                # optional in .secrets, but a present stale row still fails.
-                if (
-                    key == BOT_CREDENTIAL_KEY
-                    or label == "env"
-                    or status == "UPDATED"
-                ):
-                    ok = False
+            if status not in ("MATCH_LIVE", "NOT_SET"):
+                ok = False
 
     # Effective values for telegram-bot: .secrets overrides .env for duplicate
     # keys, matching Compose env_file ordering (env_file: .env, .secrets).
@@ -210,10 +206,14 @@ def main(argv: list[str] | None = None) -> int:
         ok = False
 
     effective_url_hash = effective_candidates["REDIS_URL"]
-    url_status = status_for(effective_url_hash, live_hash)
+    url_status = (
+        status_for(effective_url_hash, live_hash)
+        if "REDIS_URL" in effective
+        else "NOT_SET"
+    )
     url_prefix = f" sha256:{effective_url_hash}" if effective_url_hash else ""
     print(f"effective[env] REDIS_URL {url_status}{url_prefix}")
-    if url_status != "MATCH_LIVE":
+    if url_status not in ("MATCH_LIVE", "NOT_SET"):
         ok = False
 
     print("RESULT=OK" if ok else "RESULT=FAIL")

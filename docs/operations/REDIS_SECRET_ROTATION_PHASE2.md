@@ -477,7 +477,7 @@ done
    ```
    Expected: every present credential row is `MATCH_LIVE`, the effective
    `telegram-bot` `REDIS_PASSWORD` row is `MATCH_LIVE`, and `RESULT=OK`. Any
-   `UPDATED` or `MISSING` is a stop condition. The checker prints only
+   `UPDATED` or `MISSING` is a stop condition. `NOT_SET` is normal for `REDIS_URL`. The checker prints only
    8-character SHA-256 prefixes (never values, lengths, or full digests).
 6. **Recreate the 9 Redis-credential SOWKNOW client services**:
    `backend`, `celery-light`, `celery-entities`, `celery-articles`,
@@ -514,10 +514,10 @@ done
 - **2026-12-22 — re-verified.** Unauthenticated access gets `NOAUTH`, the live
   secret gets `PONG`, and the effective `REDIS_PASSWORD` matches live in 8/8
   containers. `REDIS_URL` matches in 7/7; `telegram-bot` has none by design.
-- **Open: checker `RESULT=FAIL`.** `REDIS_PASSWORD` is `MATCH_LIVE` in both
-  files, but `.env` has no `REDIS_URL`, which `verify_redis_env.py` requires.
-  Compose builds the seven service URLs from `REDIS_PASSWORD`, so the running
-  services are unaffected. Gate 2 is not formally accepted until this is decided.
+- **Gate 2 accepted 2026-12-22: checker `RESULT=OK`.** It first returned `FAIL`
+  only because it required `REDIS_URL` in `.env`. That requirement was wrong:
+  Compose builds all seven service URLs from `REDIS_PASSWORD`. The operator
+  approved correcting the rule. A `REDIS_URL` that is set must still match.
 - **Reboot persistence was missing** from the original procedure and was added
   on 2026-12-22. The restore was tested on a scratch path, not by a real reboot.
 - **Restarts after the hold came from Guardian**, per `guardian_heal_audit`, not

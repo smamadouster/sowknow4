@@ -3446,6 +3446,36 @@
       "related_bugs": [],
       "occurrences": 1,
       "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-211",
+      "timestamp": "2026-12-22",
+      "error_message": "verify_redis_env.py RESULT=FAIL although all credentials match",
+      "file": "scripts/verify_redis_env.py",
+      "root_cause": "Checker required REDIS_URL in .env, but Compose derives it from REDIS_PASSWORD",
+      "fix": "REDIS_URL optional (NOT_SET); still must match when set; test pins the Compose premise",
+      "tags": [
+        "redis",
+        "checker"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-212",
+      "timestamp": "2026-12-22",
+      "error_message": "pre-commit hook ignored: not set as executable",
+      "file": ".githooks/pre-commit",
+      "root_cause": "Hooks and verify_tree.sh were committed as 100644; the hook also skips verify_tree.sh unless it is executable",
+      "fix": "Committed as 100755",
+      "tags": [
+        "git",
+        "hooks"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
     }
   ]
 }

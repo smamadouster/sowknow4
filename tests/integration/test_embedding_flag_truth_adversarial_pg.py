@@ -266,3 +266,22 @@ def test_a_flag_is_never_true_over_a_random_history(pg, servers):
         except RuntimeError:
             assert not any(norms(pg))
         assert flag_of(pg, document) == all(norms(pg))
+
+
+@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadError])
+def test_a_chunk_that_drops_the_connection_costs_only_itself(pg, servers, error):
+    """V3: one permanently bad chunk, whose symptom is not an HTTP status but a lost connection."""
+
+    def answer(host, texts):
+        if "t3" in texts:
+            raise error("connection lost")
+        return httpx.Response(200, json=[FRESH] * len(texts))
+
+    servers(answer)
+    document, _ = add_document(pg, [(f"t{n}", None) for n in range(10)])
+    try:
+        pipeline_tasks._run_embed(str(document))
+    except RuntimeError:
+        pass  # what counts is what the document is left with
+    assert [n is None for n in norms(pg)] == [n == 3 for n in range(10)]
+    assert flag_of(pg, document) is False

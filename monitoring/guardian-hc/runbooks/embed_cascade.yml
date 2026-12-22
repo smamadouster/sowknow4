@@ -2,8 +2,9 @@ name: embed_cascade
 description: >
   Embed server is in a CPU death-spiral (>150 % CPU) because the pipeline.embed
   Celery queue is flooded with retrying tasks.  Restarting the container without
-  clearing the queue causes an immediate regression.  This runbook purges the
-  queue first, then restarts, then verifies.
+  clearing the queue causes an immediate regression.  This runbook restarts and
+  verifies; the queue is purged just before the restart, and only once the
+  restart gate has allowed it, because a purge loses the queued work.
 
 triggers:
   - check_name: embed_server_cascade
@@ -18,31 +19,25 @@ steps:
       REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed
     expect_returncode: 0
     timeout: 10
-    on_success: purge_queue
-    on_failure: escalate
-
-  # Step 2: Purge the flooded queue
-  - id: purge_queue
-    name: "Purge pipeline.embed queue"
-    action: exec
-    container: sowknow-redis
-    command: >-
-      REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0
-    expect_returncode: 0
-    timeout: 10
     on_success: restart_embed_server
     on_failure: escalate
 
-  # Step 3: Restart embed-server (RestartTracker gates this)
+  # Step 2: Purge the flooded queue and restart embed-server (gated)
   - id: restart_embed_server
     name: "Restart embed-server container"
     action: restart_container
     container: sowknow-embed-server
+    before_restart:   # runs only if the restart is allowed; a failure cancels it
+      container: sowknow-redis
+      command: >-
+        REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0
+      expect_returncode: 0
+      timeout: 10
     wait_after: 30
     on_success: verify_after_restart
     on_failure: escalate
 
-  # Step 4: Verify /embed works and CPU has dropped
+  # Step 3: Verify /embed works and CPU has dropped
   - id: verify_after_restart
     name: "Verify embed server healthy post-restart"
     action: exec
@@ -75,12 +70,12 @@ steps:
     terminal: true
 
   - id: escalate
-    name: "Escalate: embed cascade not resolved after purge + restart"
+    name: "Escalate: embed cascade not resolved"
     action: alert
     message: >-
       🔴 *Guardian runbook: embed_cascade — ESCALATED*
 
-      Embed server CPU cascade persists after queue purge and restart.
+      Embed server CPU cascade not resolved.
       Manual investigation needed:
       • `docker logs sowknow-embed-server`
       • `docker exec sowknow-redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed'`

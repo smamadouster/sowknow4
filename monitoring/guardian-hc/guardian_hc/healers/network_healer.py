@@ -7,7 +7,10 @@ surgically deleting only the identified stale handles.
 The heal strategy (fast path — no Docker restart needed):
   1. For each stale handle: nft delete rule ip raw PREROUTING handle N
   2. TCP probe to verify connectivity restored
-  3. If probe still fails: fallback to flush entire chain + docker restart
+  3. If probe still fails: fallback to flush the entire chain
+
+Guardian never restarts the Docker daemon: that would restart every container
+on the host, including those configured with auto_heal.restart=false.
 
 Commands run on the HOST via nsenter (PID 1).
 """
@@ -114,11 +117,9 @@ class NetworkHealer:
             logger.info("network_healer.complete", healed=True, actions=actions)
             return {"healed": True, "actions": actions}
 
-        # Step 3: Fallback — flush entire chain + restart Docker
+        # Step 3: Fallback — flush entire chain
         # Used when surgical deletion wasn't sufficient (e.g. nft version quirk).
         logger.warning("network_healer.fallback_flush", reason="probe still failing after handle deletion")
-        rc = 1  # tracks fallback nft flush success
-        rc2 = 1  # tracks docker restart success in fallback
 
         # The gate can become active after the pre-delete check; re-check
         # before the fallback nft flush so no fallback mutation runs while
@@ -132,7 +133,7 @@ class NetworkHealer:
                 flag_path=str(maintenance_flag_path()),
             )
             actions.append(
-                "fallback: nftables flush and Docker daemon restart skipped — maintenance gate active"
+                "fallback: nftables flush skipped — maintenance gate active"
             )
         else:
             rc, _, err = await _host_exec(
@@ -141,14 +142,14 @@ class NetworkHealer:
             )
             if rc == 0:
                 actions.append("fallback: nftables raw PREROUTING flushed")
-                rc2, _, _ = await _host_exec(
-                    "systemctl", "restart", "docker",
-                    timeout=60,
-                )
-                if rc2 == 0:
-                    actions.append("fallback: Docker daemon restarted")
+                probe_ok = await self._tcp_probe_verify()
+                if not probe_ok:
+                    actions.append(
+                        "fallback: probe still failing — a Docker daemon restart "
+                        "may be needed and must be done manually"
+                    )
 
-        healed = bool(deleted) or (rc == 0 and rc2 == 0)
+        healed = bool(deleted) or probe_ok
         logger.info("network_healer.complete", healed=healed, actions=actions)
         result = {"healed": healed, "actions": actions}
         if fallback_blocked:

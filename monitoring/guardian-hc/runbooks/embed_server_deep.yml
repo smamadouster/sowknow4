@@ -42,36 +42,28 @@ steps:
       REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed
     expect_returncode: 0
     timeout: 10
-    on_success: purge_if_flooded
-    on_failure: restart_embed_server
-
-  # Step 3: Purge queue if it is dangerously deep
-  - id: purge_if_flooded
-    name: "Purge pipeline.embed if flooded"
-    action: exec
-    container: sowknow-redis
-    command: >-
-      DEPTH=$(REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed);
-      if [ "$DEPTH" -gt 250 ]; then
-        REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0 && echo "PURGED";
-      else
-        echo "OK";
-      fi
-    expect_in_stdout: "OK"
-    timeout: 10
     on_success: restart_embed_server
     on_failure: restart_embed_server
 
-  # Step 4: Restart embed-server
+  # Step 3: Restart embed-server, purging the queue first if it is flooded
   - id: restart_embed_server
     name: "Restart embed-server container"
     action: restart_container
     container: sowknow-embed-server
+    before_restart:   # runs only if the restart is allowed; a failure cancels it
+      container: sowknow-redis
+      command: >-
+        DEPTH=$(REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed);
+        if [ "$DEPTH" -gt 250 ]; then
+          REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0;
+        fi
+      expect_returncode: 0
+      timeout: 10
     wait_after: 30
     on_success: verify_after_restart
     on_failure: escalate
 
-  # Step 5: Verify /embed works after restart
+  # Step 4: Verify /embed works after restart
   - id: verify_after_restart
     name: "Verify embed server generates vectors post-restart"
     action: exec

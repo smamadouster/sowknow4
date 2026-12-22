@@ -76,6 +76,7 @@ class HealResult:
     action: str
     success: bool
     details: str = ""
+    blocked: str = ""                    # restart-gate code: nothing was restarted
     timestamp: datetime = field(default_factory=_now_utc)
 
 

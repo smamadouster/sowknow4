@@ -11,11 +11,15 @@ instead of falling back to a generic container restart. This enables:
   - Root-cause diagnosis before any destructive action
   - Ordered escalation (diagnose → targeted fix → restart → rebuild → alert human)
   - Probe error detection (don't restart a healthy container because a probe is broken)
-  - Suppression-aware restarts (all container restarts go through RestartTracker)
+  - Gated restarts (RestartTracker, then the shared RestartGate in ContainerHealer)
+  - No restart when the diagnosis step before it could not run (timeout, Docker error)
 
 Step actions:
   exec               — run a command inside a container via docker exec
   restart_container  — restart a container (gated through RestartTracker)
+                       before_restart: an exec step (container, command, ...) run
+                       only once the restart is granted. Put anything destructive
+                       there, never in an earlier step.
   http_check         — GET an HTTP URL and check the status code
   alert              — send a Telegram/email alert
   wait               — sleep N seconds (for post-restart stabilisation)
@@ -53,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+from guardian_hc.probe_errors import describe_exc, docker_exec_failed
 
 if TYPE_CHECKING:
     from guardian_hc.core import GuardianHC
@@ -66,6 +71,8 @@ class StepResult:
     action: str
     success: bool
     output: str = ""
+    check_error: bool = False   # the step itself could not run: no verdict
+    refused: bool = False       # restart step only: no restart was requested
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -107,12 +114,33 @@ class RunbookEngine:
             try:
                 with open(path) as f:
                     rb = yaml.safe_load(f)
+                self._gate_legacy_purge(rb)
                 name = rb.get("name", path.stem)
                 self._runbooks[name] = rb
                 count += 1
             except Exception as e:
                 logger.error("runbooks.load_failed", path=str(path), error=str(e)[:200])
         logger.info("runbooks.loaded", count=count, dir=runbooks_dir)
+
+    @staticmethod
+    def _gate_legacy_purge(rb: dict) -> None:
+        """Move a queue purge that leads to a restart into that restart.
+
+        Runbooks are mounted from the checkout and may be older than this image:
+        they purged in a step of its own, even if the restart was then refused.
+        """
+        steps = rb.get("steps", [])
+        restarts = {s["id"]: s for s in steps if s.get("action") == "restart_container"}
+        for purge in [s for s in steps if "LTRIM" in str(s.get("command", ""))]:
+            restart = restarts.get(purge.get("on_success"))
+            if restart is None or "before_restart" in restart:
+                continue
+            restart["before_restart"] = purge
+            steps.remove(purge)
+            for step in steps:
+                for key in ("on_success", "on_failure"):
+                    if step.get(key) == purge["id"]:
+                        step[key] = restart["id"]
 
     @property
     def loaded(self) -> list[str]:
@@ -139,7 +167,7 @@ class RunbookEngine:
         context: dict | None = None,
     ) -> RunbookResult:
         """Execute a runbook and return the result."""
-        ctx = context or {}
+        ctx = dict(context or {})
         start = datetime.now(timezone.utc)
         result = RunbookResult(runbook_name=runbook.get("name", "?"), check_name=check_name)
 
@@ -158,6 +186,9 @@ class RunbookEngine:
             logger.info("runbook.step", runbook=runbook["name"], step=current_id, action=step.get("action"))
             step_result = await self._execute_step(step, ctx)
             result.steps_executed.append(step_result)
+            ctx["check_error"] = step_result.check_error
+            if step_result.refused:
+                ctx["restart_refused"] = step_result.output
 
             if step.get("terminal", False):
                 result.outcome = step["id"]
@@ -202,7 +233,8 @@ class RunbookEngine:
             return await fn(step, ctx)
         except Exception as exc:
             logger.error("runbook.step_exception", step=step["id"], error=str(exc)[:200])
-            return StepResult(step_id=step["id"], action=action, success=False, output=str(exc)[:300])
+            return StepResult(step_id=step["id"], action=action, success=False,
+                              output=describe_exc(exc), check_error=action == "exec")
 
     async def _exec(self, step: dict, ctx: dict) -> StepResult:
         container = step.get("container", "")
@@ -217,7 +249,7 @@ class RunbookEngine:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return StepResult(step_id=step["id"], action="exec", success=False,
-                              output=f"timed out after {timeout}s")
+                              output=f"timed out after {timeout}s", check_error=True)
 
         stdout = proc.stdout.strip()
         stderr = proc.stderr.strip()
@@ -242,7 +274,8 @@ class RunbookEngine:
         if stderr:
             output += f" stderr={stderr[:300]}"
 
-        return StepResult(step_id=step["id"], action="exec", success=success, output=output)
+        return StepResult(step_id=step["id"], action="exec", success=success, output=output,
+                          check_error=docker_exec_failed(proc))
 
     async def _restart_container(self, step: dict, ctx: dict) -> StepResult:
         container = step.get("container", "")
@@ -258,18 +291,34 @@ class RunbookEngine:
                 action="restart_container",
                 success=False,
                 output="blocked: Guardian maintenance gate is active; restart skipped",
+                refused=True,
             )
+        if ctx.get("check_error"):
+            return StepResult(step_id=step["id"], action="restart_container", success=False,
+                              output="blocked: the diagnosis step could not run; state unknown", refused=True)
         guardian = self._guardian
         tracker = guardian._get_tracker(container)
         can, msg = tracker.can_restart()
         if not can:
             logger.warning("runbook.restart_suppressed", container=container, reason=msg[:200])
             return StepResult(step_id=step["id"], action="restart_container", success=False,
-                              output=f"suppressed: {msg[:300]}")
+                              output=f"suppressed: {msg[:300]}", refused=True)
 
         from guardian_hc.healers.container_healer import ContainerHealer
-        healer = ContainerHealer()
-        out = await healer.heal(container)
+        healer = ContainerHealer(guardian.restart_gate)
+        prepare = step.get("before_restart")
+
+        async def before_restart() -> str:
+            result = await self._exec({**prepare, "id": f"{step['id']}.before_restart"}, ctx)
+            return "" if result.success else f"before_restart failed: {result.output}"
+
+        out = await healer.heal(container, before_restart=before_restart if prepare else None)
+        if out.get("maintenance_blocked"):
+            return StepResult(step_id=step["id"], action="restart_container", success=False,
+                              output=f"blocked: {out['error']}", refused=True)
+        if out.get("blocked"):
+            return StepResult(step_id=step["id"], action="restart_container", success=False,
+                              output=f"blocked ({out['blocked']}): {out['error'][:250]}", refused=True)
         success = out.get("healed", False)
         tracker.record_attempt(success)
         guardian._save_tracker_state()
@@ -302,6 +351,10 @@ class RunbookEngine:
         message = step.get("message", "")
         for k, v in ctx.items():
             message = message.replace(f"{{{k}}}", str(v))
+        if ctx.get("restart_refused"):
+            # The YAML text is written for a restart that did not help.
+            reason = str(ctx["restart_refused"]).replace("`", " ")
+            message = f"⛔ The container was NOT restarted: `{reason}`\n\n{message}"
         try:
             await self._guardian.alert_manager.send(message)
             return StepResult(step_id=step["id"], action="alert", success=True)

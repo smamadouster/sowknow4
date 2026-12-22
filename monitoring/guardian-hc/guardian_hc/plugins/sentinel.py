@@ -35,6 +35,7 @@ class SentinelPlugin(GuardianPlugin):
         self._redis_host = config.get("redis_host", "redis")
         self._redis_port = config.get("redis_port", 6379)
         self._queue_history: list[int] = []
+        self._restart_gate = config.get("restart_gate")
 
     async def check(self, context: CheckContext) -> list[CheckResult]:
         results: list[CheckResult] = []
@@ -57,26 +58,33 @@ class SentinelPlugin(GuardianPlugin):
     async def heal(self, result: CheckResult) -> HealResult | None:
         hint = result.heal_hint or ""
         if hint == "restart_backend":
-            healer = ContainerHealer()
+            healer = ContainerHealer(self._restart_gate)
             h = await healer.heal("sowknow-backend")
             return HealResult(
                 plugin=self.name,
                 target="sowknow-backend",
                 action="restarted",
                 success=h.get("healed", False),
+                details=h.get("action", h.get("error", "")),
+                blocked=h.get("blocked", ""),
             )
         if hint == "restart_celery_workers":
-            healer = ContainerHealer()
-            success = True
+            healer = ContainerHealer(self._restart_gate)
+            outcomes = {}
             for container in ["sowknow-celery-light", "sowknow-celery-heavy"]:
-                h = await healer.heal(container)
-                if not h.get("healed"):
-                    success = False
+                outcomes[container] = await healer.heal(container)
+            codes = [h.get("blocked", "") for h in outcomes.values()]
             return HealResult(
                 plugin=self.name,
                 target="celery-workers",
                 action="restarted",
-                success=success,
+                success=all(h.get("healed") for h in outcomes.values()),
+                details="; ".join(
+                    f"{name}: {h.get('action') or h.get('error', '')}"
+                    for name, h in outcomes.items()
+                ),
+                # "blocked" means nothing at all was restarted
+                blocked=codes[0] if all(codes) else "",
             )
         return None
 
@@ -245,7 +253,10 @@ class SentinelPlugin(GuardianPlugin):
                 try:
                     total += int(proc.stdout.strip().split()[-1])
                 except (ValueError, IndexError):
-                    pass
+                    # A partial total would look like growth on the next
+                    # reading and restart healthy workers: drop the sample.
+                    logger.warning("sentinel.queue_drain.unreadable", queue=queue)
+                    return []
 
             self._queue_history.append(total)
             if len(self._queue_history) > 6:

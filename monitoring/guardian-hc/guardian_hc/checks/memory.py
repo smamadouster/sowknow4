@@ -2,6 +2,8 @@ import re
 
 import httpx
 
+from guardian_hc.probe_errors import describe_exc
+
 # Ephemeral `docker compose run` containers (e.g. ghostshell-researcher-run-742d2e58fc28,
 # legacy <project>_<service>_run_<n>). They are one-shot jobs: by the time a
 # memory alert is read the container is already gone, so the alert can never
@@ -63,5 +65,5 @@ class MemoryChecker:
                             result["alert_suppressed"] = "ephemeral_run_container"
                         results.append(result)
         except Exception as e:
-            results.append({"container": "error", "error": str(e)[:200], "needs_healing": False})
+            results.append({"container": "error", "error": describe_exc(e), "needs_healing": False})
         return results

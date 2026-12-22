@@ -24,6 +24,8 @@ from guardian_hc.checks.network_health import NetworkHealthChecker
 from guardian_hc.checks.celery_health import CeleryHealthChecker
 from guardian_hc.healers.container_healer import ContainerHealer
 from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+from guardian_hc.probe_errors import describe_exc
+from guardian_hc.restart_gate import DOWN_STATES, RestartGate
 from guardian_hc.healers.disk_healer import DiskHealer
 from guardian_hc.healers.ssl_healer import SslHealer
 from guardian_hc.healers.network_healer import NetworkHealer
@@ -77,6 +79,13 @@ HEAL_VERIFY_TIMEOUT = 10  # seconds for the verification check itself
 # probes: a single probe times out during host load/steal spikes.
 TCP_FAILURE_THRESHOLD = 3
 TCP_RETRY_DELAY = 10  # seconds between those probes
+# An HTTP service is only declared down after this many consecutive failed
+# checks spread over at least this long (one check per patrol).
+HTTP_FAILURE_THRESHOLD = 3
+HTTP_FAILURE_WINDOW = 240  # seconds
+# Checks that could not run (Docker or DNS unavailable) alert after this many
+# consecutive times. They never restart anything.
+UNKNOWN_ALERT_THRESHOLD = 3
 
 
 @dataclass
@@ -90,11 +99,16 @@ class RestartTracker:
     suppressed_until: datetime = field(
         default_factory=lambda: datetime.min.replace(tzinfo=timezone.utc)
     )
+    # Last restart requested by any path; drives the RestartGate cooldown.
+    last_restart: datetime = field(
+        default_factory=lambda: datetime.min.replace(tzinfo=timezone.utc)
+    )
 
     def can_restart(self) -> tuple[bool, str]:
         now = datetime.now(timezone.utc)
-        if now < self.suppressed_until:
-            remaining = int((self.suppressed_until - now).total_seconds())
+        remaining = int((self.suppressed_until - now).total_seconds())
+        # Longer than any suppression: the clock was set back, so it has expired.
+        if 0 <= remaining <= RESTART_COOLDOWN_MAX and now < self.suppressed_until:
             return False, (
                 f"Restart suppressed: {self.attempts} attempts in "
                 f"{int((now - self.last_attempt).total_seconds()) + remaining}s. "
@@ -123,6 +137,7 @@ class RestartTracker:
             "attempts": self.attempts,
             "last_attempt": self.last_attempt.isoformat(),
             "suppressed_until": self.suppressed_until.isoformat(),
+            "last_restart": self.last_restart.isoformat(),
         }
 
     @classmethod
@@ -134,6 +149,9 @@ class RestartTracker:
             else datetime.min.replace(tzinfo=timezone.utc),
             suppressed_until=datetime.fromisoformat(d["suppressed_until"])
             if d.get("suppressed_until")
+            else datetime.min.replace(tzinfo=timezone.utc),
+            last_restart=datetime.fromisoformat(d["last_restart"])
+            if d.get("last_restart")
             else datetime.min.replace(tzinfo=timezone.utc),
         )
 
@@ -169,7 +187,8 @@ class GuardianHC:
         self.config = config
         self.alert_manager = AlertManager(config.alerts)
         self.container_checker = ContainerChecker()
-        self.container_healer = ContainerHealer()
+        self.restart_gate = RestartGate(self)
+        self.container_healer = ContainerHealer(self.restart_gate)
         self.disk_checker = DiskChecker(config.disk)
         self.disk_healer = DiskHealer(config.disk)
         self.memory_checker = MemoryChecker()
@@ -186,6 +205,8 @@ class GuardianHC:
         self._history: list[dict] = []
         self._restart_trackers: dict[str, RestartTracker] = {}
         self._vps_load_since: dict[str, datetime] = {}
+        self._http_failures: dict[str, tuple[int, datetime]] = {}
+        self._unknown_streaks: dict[str, int] = {}
         self.last_patrol_time: datetime = datetime.min.replace(tzinfo=timezone.utc)
         self._load_tracker_state()
 
@@ -259,7 +280,12 @@ class GuardianHC:
                 action=str(action.get("action", "")),
                 plugin=str(action.get("plugin", "")),
                 success=bool(action.get("success", False)),
-                details=str(action.get("details", "")),
+                details=str(
+                    action.get("details")
+                    or action.get("reason")
+                    or action.get("error")
+                    or ""
+                ),
             )
         except Exception as e:
             # Best-effort: never break healing, but never lose a record silently.
@@ -267,7 +293,7 @@ class GuardianHC:
                 "heal_audit.write_failed",
                 target=str(action.get("target", "")),
                 action=str(action.get("action", "")),
-                error=str(e)[:200],
+                error=describe_exc(e),
             )
 
     def get_history(self, limit: int = 50) -> list[dict]:
@@ -300,6 +326,16 @@ class GuardianHC:
             except Exception as e:
                 logger.error(
                     "plugin.check_failed", name=plugin.name, error=str(e)[:200]
+                )
+        for result in results:
+            if result.plugin == "infrastructure":
+                continue  # core checks the same containers and alerts itself
+            if result.status != "unknown":
+                self._unknown_streaks.pop(f"{result.check_name}/probe", None)
+            elif self._note_unknown(result.check_name, "probe", result.summary):
+                await self.alert_manager.send(
+                    f"⚠️ Guardian: *{result.check_name}* probe keeps failing to run, "
+                    f"state unknown, nothing restarted: `{result.summary.replace('`', ' ')}`"
                 )
         return results
 
@@ -370,7 +406,18 @@ class GuardianHC:
                                 "action": f"runbook:{rb_result.outcome}",
                                 "plugin": plugin.name,
                                 "success": rb_result.outcome in ("resolved",),
-                                "details": f"{rb_result.steps_executed[-1].output[:200] if rb_result.steps_executed else ''}",
+                                # Last failed step first: the final step is often an
+                                # alert with no output, which hid the real reason.
+                                "details": next(
+                                    (
+                                        f"{s.step_id}: {s.output[:300]}"
+                                        for s in reversed(rb_result.steps_executed)
+                                        if s.output and not s.success
+                                    ),
+                                    rb_result.steps_executed[-1].output[:200]
+                                    if rb_result.steps_executed
+                                    else "",
+                                ),
                             }
                         )
                         heal_results.append(
@@ -398,11 +445,19 @@ class GuardianHC:
                 # plugin heal hints bypassed it entirely — a flaky TCP probe
                 # during a heavy index build restarted Postgres mid-REINDEX
                 # even though auto_heal.restart was false).
-                svc_cfg = next(
-                    (s for s in self.config.services if s.container == container),
-                    None,
-                )
-                if svc_cfg is not None and svc_cfg.auto_heal.get("restart") is False:
+                refusal = self.restart_gate.policy(container)
+                if refusal and refusal["blocked"] == "not_configured":
+                    self.log_action(
+                        {
+                            "target": result.check_name,
+                            "action": "plugin_heal_blocked:not_configured",
+                            "plugin": plugin.name,
+                            "success": False,
+                            "details": refusal["error"],
+                        }
+                    )
+                    continue
+                if refusal:
                     logger.warning(
                         "plugin.heal_disabled_by_config",
                         check=result.check_name,
@@ -476,7 +531,25 @@ class GuardianHC:
 
             try:
                 heal_result = await plugin.heal(result)
-                if heal_result is not None:
+                if heal_result is not None and heal_result.blocked:
+                    # Nothing was restarted: not an attempt, not a heal.
+                    self.log_action(
+                        {
+                            "target": result.check_name,
+                            "action": f"plugin_heal_blocked:{heal_result.blocked}",
+                            "plugin": plugin.name,
+                            "success": False,
+                            "details": f"{heal_result.details}; {result.summary}",
+                        }
+                    )
+                    if heal_result.blocked != "already_running":
+                        await self.alert_manager.send(
+                            f"⚠️ Guardian: *{result.check_name}* failed but "
+                            f"`{heal_result.target}` was not restarted: "
+                            # Code span: a stray "_" makes Telegram reject Markdown
+                            f"`{heal_result.blocked}; {result.summary.replace('`', ' ')}`"
+                        )
+                elif heal_result is not None:
                     if hint.startswith("restart:"):
                         container = hint.split(":", 1)[1]
                         self._get_tracker(container).record_attempt(heal_result.success)
@@ -488,12 +561,23 @@ class GuardianHC:
                             "action": f"plugin_heal:{heal_result.action}",
                             "plugin": plugin.name,
                             "success": heal_result.success,
-                            "details": heal_result.details,
+                            "details": f"{heal_result.details}; {result.summary}",
                         }
                     )
                     heal_results.append(heal_result)
             except Exception as e:
-                logger.error("plugin.heal_failed", name=plugin.name, error=str(e)[:200])
+                logger.error(
+                    "plugin.heal_failed", name=plugin.name, error=describe_exc(e)
+                )
+                self.log_action(
+                    {
+                        "target": result.check_name,
+                        "action": "plugin_heal_error",
+                        "plugin": plugin.name,
+                        "success": False,
+                        "details": f"{describe_exc(e)}; {result.summary}",
+                    }
+                )
         return heal_results
 
     async def run_plugin_analysis(self) -> list[Insight]:
@@ -679,7 +763,30 @@ class GuardianHC:
             svc.container,
             rebuild=svc.auto_heal.get("rebuild_on_failure", False),
             compose_file=self.config.compose_file,
+            only_if_down=reason in ("container_down", "celery_down"),
         )
+
+        if heal.get("blocked"):
+            # The gate refused: nothing was restarted, so this is not an attempt.
+            self.log_action(
+                {
+                    "target": svc.name,
+                    "action": f"restart_blocked:{heal['blocked']}",
+                    "success": False,
+                    "details": f"{heal['error']}; {reason}; {detail}",
+                }
+            )
+            if heal["blocked"] != "already_running":
+                self._add_event(
+                    results,
+                    svc.name,
+                    svc.container,
+                    reason,
+                    f"{svc.name} needs attention ({reason}) but was not restarted "
+                    f"({heal['blocked']})".replace("_", " "),
+                    f"{heal['error']}. Cause: {detail}",
+                )
+            return False
 
         if heal.get("healed"):
             verified = await self._verify_container_health(svc)
@@ -764,6 +871,66 @@ class GuardianHC:
             self._save_tracker_state()
             return False
 
+    def _add_event(
+        self,
+        results: dict,
+        service: str,
+        container: str | None,
+        check_type: str,
+        summary: str,
+        details: str,
+    ) -> None:
+        """Report a problem for which no restart was attempted."""
+        now = datetime.now(timezone.utc)
+        results["failed"] += 1
+        results["events"].append(
+            AlertEvent(
+                event_id=f"{results['level']}-{service}-{check_type}-{int(now.timestamp())}",
+                severity="HIGH",
+                service=service,
+                container=container,
+                check_type=check_type,
+                patrol_level=results["level"],
+                timestamp=now,
+                summary=summary,
+                details=details,
+                heal_attempted=False,
+                heal_success=None,
+                heal_action=None,
+                restart_attempts=0,
+                restart_suppressed=False,
+            )
+        )
+
+    def _note_unknown(self, target: str, check: str, reason: str) -> bool:
+        """Count a check that could not run; True once it should alert."""
+        key = f"{target}/{check}"
+        streak = self._unknown_streaks.get(key, 0) + 1
+        self._unknown_streaks[key] = streak
+        if streak in (1, UNKNOWN_ALERT_THRESHOLD):
+            self.log_action(
+                {
+                    "target": target,
+                    "action": f"check_unknown:{check}",
+                    "success": False,
+                    "details": f"{reason}; {streak} in a row, no restart",
+                }
+            )
+        return streak >= UNKNOWN_ALERT_THRESHOLD
+
+    def _http_restart_due(self, container: str) -> tuple[bool, str]:
+        """Record one HTTP failure; True once enough of them span enough time."""
+        now = datetime.now(timezone.utc)
+        count, since = self._http_failures.get(container, (0, now))
+        restarted = since < self._get_tracker(container).last_restart <= now
+        if restarted or since > now:  # since > now: the clock was set back
+            count, since = 0, now
+        count += 1
+        self._http_failures[container] = (count, since)
+        elapsed = int((now - since).total_seconds())
+        due = count >= HTTP_FAILURE_THRESHOLD and elapsed >= HTTP_FAILURE_WINDOW
+        return due, f"{count} consecutive failures over {elapsed}s"
+
     def _find_svc_for_container(self, container_name: str) -> ServiceConfig | None:
         """Find ServiceConfig by container name."""
         for svc in self.config.services:
@@ -833,18 +1000,50 @@ class GuardianHC:
             "events": [],
         }
 
+        unknown: list[str] = []  # checks that repeatedly could not run
+        # Incidents that must stay open: "recovered" needs a service seen healthy
+        # in this patrol, not merely the absence of a new alert.
+        pending = {svc.container: svc.name for svc in self.config.services}
+        any_unknown = False
+
         for svc in self.config.services:
             status = await self.container_checker.check(svc.container)
             results["checks"].append(
                 {"service": svc.name, "type": "container", **status}
             )
 
-            if status["status"] != "running" and svc.auto_heal.get("restart", False):
-                await self._try_heal_container(
-                    svc, "container_down", results, f"status={status['status']}"
+            state = status["status"]
+            if state == "unknown":
+                any_unknown = True
+                reason = status.get("error") or "Docker reported no state"
+                if self._note_unknown(svc.name, "container", reason):
+                    unknown.append(f"{svc.name} container: {reason}")
+                continue
+            self._unknown_streaks.pop(f"{svc.name}/container", None)
+
+            if state in DOWN_STATES:
+                self._http_failures.pop(svc.container, None)
+                if svc.auto_heal.get("restart", False):
+                    if await self._try_heal_container(
+                        svc, "container_down", results, f"status={state}"
+                    ):
+                        pending.pop(svc.container, None)
+            elif state != "running":
+                # not_found, paused, restarting, removing: a restart cannot help
+                self._add_event(
+                    results,
+                    svc.name,
+                    svc.container,
+                    f"container_{state}",
+                    f"{svc.name} container is {state}".replace("_", " "),
+                    f"{svc.container} is {state}. Guardian does not restart it "
+                    "in this state.",
                 )
 
             hc = svc.health_check
+            if state == "running" and hc.get("type") not in ("http", "tcp"):
+                pending.pop(svc.container, None)
+
             if hc.get("type") == "http" and status["status"] == "running":
                 http_status = await HttpHealthChecker.check(
                     hc.get("url", ""), timeout=hc.get("timeout", 10)
@@ -852,40 +1051,74 @@ class GuardianHC:
                 results["checks"].append(
                     {"service": svc.name, "type": "http", **http_status}
                 )
-                if not http_status.get("healthy") and svc.auto_heal.get(
-                    "restart", False
-                ):
-                    await self._try_heal_container(
-                        svc,
-                        "http_unhealthy",
-                        results,
-                        str(
-                            http_status.get("error")
-                            or f"status_code={http_status.get('status_code')}"
-                        ),
-                    )
-                elif http_status.get("healthy"):
+                reason = str(
+                    http_status.get("error")
+                    or f"status_code={http_status.get('status_code')}"
+                )
+                if http_status.get("probe_error"):
+                    any_unknown = True
+                    if self._note_unknown(svc.name, "http", reason):
+                        unknown.append(f"{svc.name} http: {reason}")
+                    continue
+                self._unknown_streaks.pop(f"{svc.name}/http", None)
+                if http_status.get("healthy"):
+                    pending.pop(svc.container, None)
+                    self._http_failures.pop(svc.container, None)
                     self._clear_tracker_if_stale(svc.container)
+                elif svc.auto_heal.get("restart", False):
+                    due, streak = self._http_restart_due(svc.container)
+                    logger.warning(
+                        "http_probe.failed", service=svc.name, streak=streak, error=reason
+                    )
+                    if due and await self._try_heal_container(
+                        svc, "http_unhealthy", results, f"{reason}; {streak}"
+                    ):
+                        pending.pop(svc.container, None)
 
             elif hc.get("type") == "tcp" and status["status"] == "running":
                 tcp_status = await self._check_tcp_with_retry(svc)
                 results["checks"].append(
                     {"service": svc.name, "type": "tcp", **tcp_status}
                 )
+                if tcp_status.get("probe_error"):
+                    any_unknown = True
+                    reason = str(tcp_status.get("error", ""))
+                    if self._note_unknown(svc.name, "tcp", reason):
+                        unknown.append(f"{svc.name} tcp: {reason}")
+                    continue
+                self._unknown_streaks.pop(f"{svc.name}/tcp", None)
                 if not tcp_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(
+                    if await self._try_heal_container(
                         svc, "tcp_unhealthy", results, str(tcp_status.get("error", ""))
-                    )
+                    ):
+                        pending.pop(svc.container, None)
                 elif tcp_status.get("healthy"):
+                    pending.pop(svc.container, None)
                     self._clear_tracker_if_stale(svc.container)
+
+        results["pending"] = set(pending.values())
+        if any_unknown:
+            results["pending"].add("guardian-checks")
+        if unknown:
+            self._add_event(
+                results,
+                "guardian-checks",
+                None,
+                "checks_unknown",
+                f"Guardian could not run {len(unknown)} check(s); state unknown",
+                "No restart attempted. " + " | ".join(unknown)[:1500],
+            )
 
         if level in ("standard", "deep"):
             disk_status = await self.disk_checker.check()
             results["checks"].append({"type": "disk", **disk_status})
             if disk_status.get("needs_healing"):
-                heal = await self.disk_healer.heal()
+                if await self.restart_gate.may_prune_containers():
+                    heal = await self.disk_healer.heal()
+                else:
+                    heal = await self.disk_healer.heal_keeping_containers()
                 self.log_action({"target": "disk", **heal})
                 if heal.get("healed"):
                     results["healed"] += 1
@@ -948,7 +1181,7 @@ class GuardianHC:
                                 )
                             )
                             results["failed"] += 1
-                    elif cr.get("status") in ("not_found", "exited"):
+                    elif cr.get("status") in DOWN_STATES:
                         container = cr.get("container", "")
                         svc = self._find_svc_for_container(container)
                         if svc and svc.auto_heal.get("restart", False):
@@ -1006,7 +1239,7 @@ class GuardianHC:
                             details=f"Stale bridges: {stale_summary}. Failed probes: {probe_summary}. Heal failed: {heal.get('error', 'unknown')}",
                             heal_attempted=True,
                             heal_success=False,
-                            heal_action="nftables surgical handle deletion (fallback: flush + docker restart)",
+                            heal_action="nftables surgical handle deletion (fallback: chain flush)",
                             restart_attempts=0,
                             restart_suppressed=False,
                         )
@@ -1139,6 +1372,7 @@ class GuardianHC:
                         "celery": v2.celery,
                         "vps_load": v2.vps_load,
                         "compose_file": self.config.compose_file,
+                        "restart_gate": self.restart_gate,
                     }
                 )
             )
@@ -1154,6 +1388,7 @@ class GuardianHC:
                         ),
                         "admin_account": plugin_cfg["probes"].get("admin_account", {}),
                         "backend_url": "http://backend:8000",
+                        "restart_gate": self.restart_gate,
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
                         "nginx_url": "http://localhost",
@@ -1168,6 +1403,7 @@ class GuardianHC:
                 SentinelPlugin(
                     {
                         "backend_url": "http://backend:8000",
+                        "restart_gate": self.restart_gate,
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
                     }

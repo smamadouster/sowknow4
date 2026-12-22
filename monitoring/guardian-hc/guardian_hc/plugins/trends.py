@@ -12,6 +12,7 @@ from guardian_hc.plugin import (
     CheckContext, AnalysisContext, Severity,
 )
 from guardian_hc.db import MetricsDB
+from guardian_hc.redis_auth import redis_cli_argv
 
 logger = structlog.get_logger()
 
@@ -45,7 +46,6 @@ class TrendsPlugin(GuardianPlugin):
         self._retention_hourly_days = _parse_retention(config.get("retention_hourly", "14d")) // 24
         self._redis_host = config.get("redis_host", "redis")
         self._redis_port = config.get("redis_port", 6379)
-        self._redis_password = config.get("redis_password", "")
         self._thresholds = dict(DEFAULT_THRESHOLDS)
 
     async def check(self, context: CheckContext) -> list[CheckResult]:
@@ -165,10 +165,10 @@ class TrendsPlugin(GuardianPlugin):
     async def _collect_redis_metrics(self) -> list[tuple[str, float, str, dict]]:
         metrics = []
         try:
-            cmd = ["docker", "exec", "sowknow-redis", "redis-cli"]
-            if self._redis_password:
-                cmd.extend(["-a", self._redis_password])
-            info = subprocess.run(cmd + ["INFO", "memory"], capture_output=True, text=True, timeout=5)
+            info = subprocess.run(
+                redis_cli_argv("INFO", "memory"),
+                capture_output=True, text=True, timeout=5,
+            )
             for line in info.stdout.splitlines():
                 if line.startswith("used_memory_rss:"):
                     val = int(line.split(":")[1].strip())
@@ -209,12 +209,12 @@ class TrendsPlugin(GuardianPlugin):
     async def _collect_celery_metrics(self) -> list[tuple[str, float, str, dict]]:
         metrics = []
         try:
-            cmd = ["docker", "exec", "sowknow-redis", "redis-cli"]
-            if self._redis_password:
-                cmd.extend(["-a", self._redis_password])
             total = 0
             for queue in ["celery", "document_processing", "heavy_processing", "collection_processing"]:
-                proc = subprocess.run(cmd + ["LLEN", queue], capture_output=True, text=True, timeout=5)
+                proc = subprocess.run(
+                    redis_cli_argv("LLEN", queue),
+                    capture_output=True, text=True, timeout=5,
+                )
                 try:
                     depth = int(proc.stdout.strip().split()[-1])
                     metrics.append((f"celery.queue.{queue}", float(depth), "celery", {}))

@@ -16,6 +16,7 @@ from guardian_hc.plugin import (
     Severity,
 )
 from guardian_hc.healers.container_healer import ContainerHealer
+from guardian_hc.redis_auth import redis_cli_argv
 
 logger = structlog.get_logger()
 
@@ -33,7 +34,6 @@ class SentinelPlugin(GuardianPlugin):
         self._backend_url = config.get("backend_url", "http://backend:8000")
         self._redis_host = config.get("redis_host", "redis")
         self._redis_port = config.get("redis_port", 6379)
-        self._redis_password = config.get("redis_password", "")
         self._queue_history: list[int] = []
 
     async def check(self, context: CheckContext) -> list[CheckResult]:
@@ -221,9 +221,7 @@ class SentinelPlugin(GuardianPlugin):
     async def _check_queue_drain(self, ctx: CheckContext) -> list[CheckResult]:
         """Detect queues growing but not draining."""
         try:
-            cmd = ["docker", "exec", "sowknow-redis", "redis-cli"]
-            if self._redis_password:
-                cmd.extend(["-a", self._redis_password])
+            cmd = redis_cli_argv()
 
             total = 0
             # Real pipeline queues from celery_app.py task_routes — the previous

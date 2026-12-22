@@ -52,6 +52,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+
 if TYPE_CHECKING:
     from guardian_hc.core import GuardianHC
 
@@ -138,17 +140,6 @@ class RunbookEngine:
     ) -> RunbookResult:
         """Execute a runbook and return the result."""
         ctx = context or {}
-        # Inject Redis auth string for use in exec commands
-        rp = getattr(self._guardian, "_v2_config", None)
-        if rp:
-            redis_pw = rp.celery.get("redis_password", "") if hasattr(rp, "celery") else ""
-        else:
-            redis_pw = self._guardian.config.celery.get("redis_password", "")
-        if redis_pw:
-            ctx.setdefault("redis_auth", f"--no-auth-warning -a {redis_pw}")
-        else:
-            ctx.setdefault("redis_auth", "")
-
         start = datetime.now(timezone.utc)
         result = RunbookResult(runbook_name=runbook.get("name", "?"), check_name=check_name)
 
@@ -216,7 +207,7 @@ class RunbookEngine:
     async def _exec(self, step: dict, ctx: dict) -> StepResult:
         container = step.get("container", "")
         cmd_str = step.get("command", "")
-        # Substitute context placeholders: {redis_auth}, {check_name}, etc.
+        # Substitute context placeholders: {check_name}, etc.
         for k, v in ctx.items():
             cmd_str = cmd_str.replace(f"{{{k}}}", str(v))
 
@@ -255,6 +246,19 @@ class RunbookEngine:
 
     async def _restart_container(self, step: dict, ctx: dict) -> StepResult:
         container = step.get("container", "")
+        if maintenance_enabled():
+            logger.warning(
+                "maintenance.restart_blocked",
+                container=container,
+                source="runbook",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return StepResult(
+                step_id=step["id"],
+                action="restart_container",
+                success=False,
+                output="blocked: Guardian maintenance gate is active; restart skipped",
+            )
         guardian = self._guardian
         tracker = guardian._get_tracker(container)
         can, msg = tracker.can_restart()

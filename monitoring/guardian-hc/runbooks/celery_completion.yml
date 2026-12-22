@@ -38,7 +38,7 @@ steps:
     name: "Check Redis connectivity and queue depth"
     action: exec
     container: sowknow-redis
-    command: "redis-cli {redis_auth} PING && redis-cli {redis_auth} LLEN celery"
+    command: 'export REDISCLI_AUTH="$(cat /run/secrets/redis_password)"; redis-cli --no-auth-warning PING && redis-cli --no-auth-warning LLEN celery'
     expect_in_stdout: "PONG"
     timeout: 10
     on_success: submit_test_task

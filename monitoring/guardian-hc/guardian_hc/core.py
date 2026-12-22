@@ -23,6 +23,7 @@ from guardian_hc.checks.vps_load import VpsLoadChecker
 from guardian_hc.checks.network_health import NetworkHealthChecker
 from guardian_hc.checks.celery_health import CeleryHealthChecker
 from guardian_hc.healers.container_healer import ContainerHealer
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
 from guardian_hc.healers.disk_healer import DiskHealer
 from guardian_hc.healers.ssl_healer import SslHealer
 from guardian_hc.healers.network_healer import NetworkHealer
@@ -72,6 +73,10 @@ TRACKER_STATE_FILE = (
 )
 HEAL_VERIFY_DELAY = 20  # seconds to wait after restart before verifying health
 HEAL_VERIFY_TIMEOUT = 10  # seconds for the verification check itself
+# A TCP service is only declared down after this many consecutive failed
+# probes: a single probe times out during host load/steal spikes.
+TCP_FAILURE_THRESHOLD = 3
+TCP_RETRY_DELAY = 10  # seconds between those probes
 
 
 @dataclass
@@ -256,8 +261,14 @@ class GuardianHC:
                 success=bool(action.get("success", False)),
                 details=str(action.get("details", "")),
             )
-        except Exception:
-            pass  # audit is best-effort
+        except Exception as e:
+            # Best-effort: never break healing, but never lose a record silently.
+            logger.warning(
+                "heal_audit.write_failed",
+                target=str(action.get("target", "")),
+                action=str(action.get("action", "")),
+                error=str(e)[:200],
+            )
 
     def get_history(self, limit: int = 50) -> list[dict]:
         return self._history[-limit:]
@@ -311,10 +322,36 @@ class GuardianHC:
                 logger.warning("plugin.heal_skipped_not_found", plugin=result.plugin)
                 continue
 
+            hint = result.heal_hint or ""
+            # Maintenance gate: no mutating heal path runs while the operator
+            # flag is active — not runbooks, plugin heals, or restarts. Health
+            # checks and alerting elsewhere keep running.
+            if maintenance_enabled():
+                container = (
+                    hint.split(":", 1)[1]
+                    if hint.startswith("restart:")
+                    else result.check_name
+                )
+                logger.warning(
+                    "maintenance.restart_blocked",
+                    container=container,
+                    source=f"plugin:{plugin.name}",
+                    flag_path=str(maintenance_flag_path()),
+                )
+                self.log_action(
+                    {
+                        "target": result.check_name,
+                        "action": "heal_blocked_maintenance",
+                        "plugin": plugin.name,
+                        "success": False,
+                        "details": "Guardian maintenance gate is active; plugin heal skipped",
+                    }
+                )
+                continue
+
             # If a runbook is defined for this check, run it instead of the
             # generic plugin.heal() path — runbooks provide ordered diagnosis
             # and targeted repair before falling back to a container restart.
-            hint = result.heal_hint or ""
             if self._runbook_engine:
                 runbook = self._runbook_engine.find(result.check_name)
                 if runbook:
@@ -410,6 +447,32 @@ class GuardianHC:
                         f"Likely a probe config bug or a code error — manual investigation needed."
                     )
                     continue
+
+            # Final gate immediately before the mutating plugin call: the
+            # maintenance flag can appear while runbook selection and restart
+            # bookkeeping above are running.
+            if maintenance_enabled():
+                container = (
+                    hint.split(":", 1)[1]
+                    if hint.startswith("restart:")
+                    else result.check_name
+                )
+                logger.warning(
+                    "maintenance.restart_blocked",
+                    container=container,
+                    source=f"plugin:{plugin.name}",
+                    flag_path=str(maintenance_flag_path()),
+                )
+                self.log_action(
+                    {
+                        "target": result.check_name,
+                        "action": "heal_blocked_maintenance",
+                        "plugin": plugin.name,
+                        "success": False,
+                        "details": "Guardian maintenance gate is active; plugin heal skipped",
+                    }
+                )
+                continue
 
             try:
                 heal_result = await plugin.heal(result)
@@ -516,10 +579,74 @@ class GuardianHC:
             return check.get("healthy", False)
         return status["status"] == "running"
 
+    async def _check_tcp_with_retry(self, svc: ServiceConfig) -> dict:
+        """Probe a TCP service; unhealthy only after consecutive failures."""
+        hc = svc.health_check
+        for attempt in range(1, TCP_FAILURE_THRESHOLD + 1):
+            status = await TcpHealthChecker.check(
+                hc.get("host", "localhost"), hc.get("port", 0)
+            )
+            if status.get("healthy"):
+                break
+            logger.warning(
+                "tcp_probe.failed",
+                service=svc.name,
+                attempt=attempt,
+                threshold=TCP_FAILURE_THRESHOLD,
+                error=status.get("error", ""),
+            )
+            if attempt < TCP_FAILURE_THRESHOLD:
+                await asyncio.sleep(TCP_RETRY_DELAY)
+        return status
+
     async def _try_heal_container(
-        self, svc: ServiceConfig, reason: str, results: dict
+        self, svc: ServiceConfig, reason: str, results: dict, detail: str = ""
     ) -> bool:
         """Attempt container restart with cooldown + post-heal verification."""
+        if maintenance_enabled():
+            results["failed"] += 1
+            results["events"].append(
+                AlertEvent(
+                    event_id=(
+                        f"{results['level']}-{svc.name}-{reason}-maintenance_blocked-"
+                        f"{int(datetime.now(timezone.utc).timestamp())}"
+                    ),
+                    severity="CRITICAL",
+                    service=svc.name,
+                    container=svc.container,
+                    check_type=f"{reason}_maintenance_blocked",
+                    patrol_level=results["level"],
+                    timestamp=datetime.now(timezone.utc),
+                    summary=(
+                        f"{svc.name} needs healing ({reason}) but Guardian "
+                        "maintenance gate is active"
+                    ),
+                    details=(
+                        f"Restart blocked by maintenance flag {maintenance_flag_path()}. "
+                        "No restart attempted; alerting continues."
+                    ),
+                    heal_attempted=False,
+                    heal_success=None,
+                    heal_action=None,
+                    restart_attempts=0,
+                    restart_suppressed=False,
+                )
+            )
+            self.log_action(
+                {
+                    "target": svc.name,
+                    "action": "heal_blocked_maintenance",
+                    "reason": reason,
+                    "flag_path": str(maintenance_flag_path()),
+                }
+            )
+            logger.warning(
+                "maintenance.restart_blocked",
+                container=svc.container,
+                source="v1_auto_heal",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return False
         tracker = self._get_tracker(svc.container)
         can, msg = tracker.can_restart()
         if not can:
@@ -560,10 +687,12 @@ class GuardianHC:
                 tracker.record_attempt(True)
                 self.log_action(
                     {
+                        **heal,
                         "target": svc.name,
                         "action": f"restart_{reason}",
                         "verified": True,
-                        **heal,
+                        "success": True,
+                        "details": detail,
                     }
                 )
                 results["healed"] += 1
@@ -573,10 +702,12 @@ class GuardianHC:
                 tracker.record_attempt(False)
                 self.log_action(
                     {
+                        **heal,
                         "target": svc.name,
                         "action": f"restart_{reason}",
                         "verified": False,
-                        **heal,
+                        "success": False,
+                        "details": f"post-heal verification failed; {detail}",
                     }
                 )
                 results["failed"] += 1
@@ -602,7 +733,15 @@ class GuardianHC:
                 return False
         else:
             tracker.record_attempt(False)
-            self.log_action({"target": svc.name, "action": f"restart_{reason}", **heal})
+            self.log_action(
+                {
+                    **heal,
+                    "target": svc.name,
+                    "action": f"restart_{reason}",
+                    "success": False,
+                    "details": f"{heal.get('error', '')}; {detail}",
+                }
+            )
             results["failed"] += 1
             results["events"].append(
                 AlertEvent(
@@ -647,7 +786,9 @@ class GuardianHC:
         """
         svc = self._find_svc_for_container(ms["container"])
         if svc and svc.auto_heal.get("restart", False):
-            await self._try_heal_container(svc, "memory_critical", results)
+            await self._try_heal_container(
+                svc, "memory_critical", results, f"memory {ms.get('mem_pct')}%"
+            )
             return
         if svc:
             summary = f"{svc.name} memory at {ms.get('mem_pct')}% (auto-heal disabled)"
@@ -699,7 +840,9 @@ class GuardianHC:
             )
 
             if status["status"] != "running" and svc.auto_heal.get("restart", False):
-                await self._try_heal_container(svc, "container_down", results)
+                await self._try_heal_container(
+                    svc, "container_down", results, f"status={status['status']}"
+                )
 
             hc = svc.health_check
             if hc.get("type") == "http" and status["status"] == "running":
@@ -712,21 +855,29 @@ class GuardianHC:
                 if not http_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(svc, "http_unhealthy", results)
+                    await self._try_heal_container(
+                        svc,
+                        "http_unhealthy",
+                        results,
+                        str(
+                            http_status.get("error")
+                            or f"status_code={http_status.get('status_code')}"
+                        ),
+                    )
                 elif http_status.get("healthy"):
                     self._clear_tracker_if_stale(svc.container)
 
             elif hc.get("type") == "tcp" and status["status"] == "running":
-                tcp_status = await TcpHealthChecker.check(
-                    hc.get("host", "localhost"), hc.get("port", 0)
-                )
+                tcp_status = await self._check_tcp_with_retry(svc)
                 results["checks"].append(
                     {"service": svc.name, "type": "tcp", **tcp_status}
                 )
                 if not tcp_status.get("healthy") and svc.auto_heal.get(
                     "restart", False
                 ):
-                    await self._try_heal_container(svc, "tcp_unhealthy", results)
+                    await self._try_heal_container(
+                        svc, "tcp_unhealthy", results, str(tcp_status.get("error", ""))
+                    )
                 elif tcp_status.get("healthy"):
                     self._clear_tracker_if_stale(svc.container)
 
@@ -801,7 +952,12 @@ class GuardianHC:
                         container = cr.get("container", "")
                         svc = self._find_svc_for_container(container)
                         if svc and svc.auto_heal.get("restart", False):
-                            await self._try_heal_container(svc, "celery_down", results)
+                            await self._try_heal_container(
+                                svc,
+                                "celery_down",
+                                results,
+                                f"status={cr.get('status')}",
+                            )
 
             # Network health -- CRITICAL: detect stale nftables + broken connectivity
             net_status = await self.network_checker.check()
@@ -980,6 +1136,8 @@ class GuardianHC:
                         "disk": v2.disk,
                         "ssl": v2.ssl,
                         "network": v2.network,
+                        "celery": v2.celery,
+                        "vps_load": v2.vps_load,
                         "compose_file": self.config.compose_file,
                     }
                 )
@@ -998,9 +1156,6 @@ class GuardianHC:
                         "backend_url": "http://backend:8000",
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": _resolve_env(
-                            v2.celery.get("redis_password", "")
-                        ),
                         "nginx_url": "http://localhost",
                     }
                 )
@@ -1015,9 +1170,6 @@ class GuardianHC:
                         "backend_url": "http://backend:8000",
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": _resolve_env(
-                            v2.celery.get("redis_password", "")
-                        ),
                     }
                 )
             )
@@ -1036,7 +1188,6 @@ class GuardianHC:
                         ),
                         "redis_host": v2.celery.get("redis_host", "redis"),
                         "redis_port": v2.celery.get("redis_port", 6379),
-                        "redis_password": v2.celery.get("redis_password", ""),
                     }
                 )
             )

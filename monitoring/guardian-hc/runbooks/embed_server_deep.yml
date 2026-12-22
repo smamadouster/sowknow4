@@ -39,7 +39,7 @@ steps:
     action: exec
     container: sowknow-redis
     command: >-
-      redis-cli {redis_auth} LLEN pipeline.embed
+      REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed
     expect_returncode: 0
     timeout: 10
     on_success: purge_if_flooded
@@ -51,9 +51,9 @@ steps:
     action: exec
     container: sowknow-redis
     command: >-
-      DEPTH=$(redis-cli {redis_auth} LLEN pipeline.embed);
+      DEPTH=$(REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed);
       if [ "$DEPTH" -gt 250 ]; then
-        redis-cli {redis_auth} LTRIM pipeline.embed 1 0 && echo "PURGED";
+        REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LTRIM pipeline.embed 1 0 && echo "PURGED";
       else
         echo "OK";
       fi

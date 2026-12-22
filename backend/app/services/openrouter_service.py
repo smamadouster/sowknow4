@@ -4,7 +4,7 @@ OpenRouter provides OpenAI-compatible API access to multiple LLMs.
 Primary model: deepseek/deepseek-v4-flash-0731 (cost-efficient FR/EN balance for family narrative).
 Tiered stack: simple=deepseek/deepseek-v4-flash-0731, standard=deepseek/deepseek-v4-flash-0731,
 complex=deepseek/deepseek-v4-pro.
-Model-level fallback per tier: qwen/qwen3.8-max — tried once when the primary
+Model-level fallback per tier: qwen/qwen3.8-max-0902 — tried once when the primary
 tier model fails (400/404 invalid model, 429 rate limit, or 5xx).
 
 CONTEXT CACHING:
@@ -37,21 +37,21 @@ logger = logging.getLogger(__name__)
 
 # Configuration
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://sakanal.gollamtech.com/v1")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4-flash-0731")
 
 # Tiered model configuration for cost/quality optimization
 OPENROUTER_TIER_MODELS = {
-    "complex": os.getenv("OPENROUTER_TIER_COMPLEX", "deepseek/deepseek-v4-pro"),
-    "standard": os.getenv("OPENROUTER_TIER_STANDARD", "deepseek/deepseek-v4-flash-0731"),
+    "complex": os.getenv("OPENROUTER_TIER_COMPLEX", "anthropic/claude-sonnet-4"),
+    "standard": os.getenv("OPENROUTER_TIER_STANDARD", "deepseek/deepseek-v4-pro"),
     "simple": os.getenv("OPENROUTER_TIER_SIMPLE", "deepseek/deepseek-v4-flash-0731"),
 }
 # Model-level fallback per tier — tried once when the primary tier model fails
 # with 400/404 (invalid/deprecated model), 429 (rate limit), or 5xx (server error).
 OPENROUTER_TIER_FALLBACK_MODELS = {
-    "complex": os.getenv("OPENROUTER_TIER_FALLBACK_COMPLEX", "qwen/qwen3.8-max"),
-    "standard": os.getenv("OPENROUTER_TIER_FALLBACK_STANDARD", "qwen/qwen3.8-max"),
-    "simple": os.getenv("OPENROUTER_TIER_FALLBACK_SIMPLE", "qwen/qwen3.8-max"),
+    "complex": os.getenv("OPENROUTER_TIER_FALLBACK_COMPLEX", "qwen/qwen3.8-max-0902"),
+    "standard": os.getenv("OPENROUTER_TIER_FALLBACK_STANDARD", "qwen/qwen3.8-max-0902"),
+    "simple": os.getenv("OPENROUTER_TIER_FALLBACK_SIMPLE", "qwen/qwen3.8-max-0902"),
 }
 OPENROUTER_TIER_BUDGET_PCT = {
     "complex": 0.5,  # 50% of daily budget reserved for complex tasks
@@ -75,6 +75,10 @@ from app.services.sakanal_attribution import current_feature, current_request_id
 
 REDIS_URL = safe_redis_url()
 CACHE_TTL_SECONDS = 3600  # 1 hour TTL for cached responses
+#: TTL of the streaming replay cache — aligned on the SAKANAL governor's 60s
+#: zombie window. An identical STREAMING request inside the window is replayed
+#: locally instead of re-emitted (the governor would block it as zombie_loop).
+STREAM_REPLAY_TTL_SECONDS = 60
 CACHE_KEY_PREFIX = "sowknow:openrouter:cache:"
 
 # Context window limits (in tokens)
@@ -324,7 +328,7 @@ class OpenRouterService:
         return model
 
     def _fallback_model_for(self, tier: str) -> str | None:
-        """Return the model-level fallback for a tier (e.g. qwen3.8-max).
+        """Return the model-level fallback for a tier (e.g. qwen3.8-max-0902).
 
         Used as the escape hatch when the primary tier model fails with
         400/404/429/5xx. Returns None if unset or identical to the tier model.
@@ -553,6 +557,26 @@ class OpenRouterService:
         model = _model_override or self.select_model_for_tier(tier)
         self._last_model = model
 
+        # --- Streaming replay (governor-grade dedupe) ---
+        # Non-streaming requests are already deduplicated by the 1h Redis cache
+        # above; streaming bypasses it by design. SAKANAL's governor blocks an
+        # identical request repeated within 60s (zombie_loop), so replay the
+        # completed stream locally instead of re-emitting it.
+        # PRIVACY: confidential queries are never replayed nor stored.
+        replay_key = None
+        if stream and not is_confidential:
+            replay_key = self._replay_key(model, truncated_messages, tier)
+            replay_redis = _get_redis_client()
+            if replay_redis:
+                try:
+                    replayed = await asyncio.to_thread(replay_redis.get, replay_key)
+                    if replayed and isinstance(replayed, str):
+                        logger.info("OpenRouter stream replay HIT (60s dedupe): %s", replay_key[:50])
+                        yield replayed
+                        return
+                except Exception as replay_err:
+                    logger.warning(f"Stream replay read error, proceeding with API call: {replay_err}")
+
         # --- Provider-aware dynamic throttling (blueprint §2.3 Tier C) ---
         from app.services.openrouter_throttle import openrouter_throttle
 
@@ -590,6 +614,7 @@ class OpenRouterService:
                     if cache_status:
                         logger.info(f"OpenRouter native cache {cache_status}: tier={tier}, model={model}, stream=True")
 
+                    replay_chunks: list[str] = []
                     async for line in response.aiter_lines():
                         if line.strip():
                             if line.startswith("data: "):
@@ -602,11 +627,26 @@ class OpenRouterService:
                                         delta = data["choices"][0].get("delta", {})
                                         content = delta.get("content", "")
                                         if content:
+                                            replay_chunks.append(content)
                                             yield content
                                 except json.JSONDecodeError:
                                     continue
                     # Record successful streaming request for throttle accounting
                     openrouter_throttle.record_request(model)
+
+                    # Store the completed stream for 60s replay (governor dedupe)
+                    if replay_key and replay_chunks:
+                        replay_redis = _get_redis_client()
+                        if replay_redis:
+                            try:
+                                await asyncio.to_thread(
+                                    replay_redis.setex,
+                                    replay_key,
+                                    STREAM_REPLAY_TTL_SECONDS,
+                                    "".join(replay_chunks),
+                                )
+                            except Exception as replay_err:
+                                logger.warning(f"Stream replay store error: {replay_err}")
             else:
                 response = await client.post(
                     f"{self.base_url}/chat/completions",
@@ -695,7 +735,7 @@ class OpenRouterService:
                 pass
 
             # Model-level failover (2026-08-05): a single retry on the tier's
-            # fallback model (default qwen/qwen3.8-max) for 400/404 (invalid/
+            # fallback model (default qwen/qwen3.8-max-0902) for 400/404 (invalid/
             # deprecated model), 429 (per-model rate limit), or 5xx (server
             # error). The tenacity decorator cannot retry an async-generator
             # body, so this recursion is the real retry path. Yielding a raw
@@ -745,6 +785,16 @@ class OpenRouterService:
         except httpx.HTTPError as e:
             logger.error(f"OpenRouter connection error: {str(e)}")
             yield f"Error: {str(e)}"
+
+    @staticmethod
+    def _replay_key(model: str, messages: list[dict], tier: str) -> str:
+        """Stable key for the 60s streaming replay cache (governor dedupe)."""
+        blob = json.dumps(
+            {"model": model, "tier": tier, "messages": messages},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return f"sowknow:openrouter:replay:{hashlib.sha256(blob.encode()).hexdigest()}"
 
     def invalidate_collection_cache(self, collection_id: str) -> int:
         """Invalidate all cached responses associated with a collection.

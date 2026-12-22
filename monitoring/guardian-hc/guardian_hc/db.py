@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import datetime
@@ -88,6 +89,47 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+# Statements queue behind each other, so one hung statement must not block the
+# rest forever.
+_PG_COMMAND_TIMEOUT = 30  # seconds
+
+
+class _SerialPgConnection:
+    """Queue operations on one asyncpg connection.
+
+    asyncpg allows a single operation at a time per connection, but the
+    critical/standard/deep patrols run concurrently. Unqueued, overlapping
+    calls fail with "another operation is in progress" and the write is lost.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self._lock = asyncio.Lock()
+
+    async def execute(self, *args: Any) -> Any:
+        async with self._lock:
+            return await self._conn.execute(*args)
+
+    async def executemany(self, *args: Any) -> Any:
+        async with self._lock:
+            return await self._conn.executemany(*args)
+
+    async def fetch(self, *args: Any) -> Any:
+        async with self._lock:
+            return await self._conn.fetch(*args)
+
+    async def fetchrow(self, *args: Any) -> Any:
+        async with self._lock:
+            return await self._conn.fetchrow(*args)
+
+    def is_closed(self) -> bool:
+        return self._conn.is_closed()
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._conn.close()
+
+
 class MetricsDB:
     """Shared database layer for Guardian v2 metrics and patterns.
 
@@ -98,7 +140,8 @@ class MetricsDB:
     def __init__(self, pg_dsn: str | None, fallback_path: str = "/tmp/guardian-metrics-buffer.db") -> None:
         self._pg_dsn = pg_dsn
         self._fallback_path = fallback_path
-        self._pg_conn: Any = None          # asyncpg connection
+        self._pg_conn: _SerialPgConnection | None = None
+        self._connect_lock = asyncio.Lock()
         self._sqlite_conn: Any = None      # aiosqlite connection
         self._use_pg = False
 
@@ -110,7 +153,7 @@ class MetricsDB:
         """Connect to PostgreSQL if configured, else fall back to SQLite."""
         if self._pg_dsn and asyncpg is not None:
             try:
-                self._pg_conn = await asyncpg.connect(self._pg_dsn)
+                self._pg_conn = await self._open_pg()
                 await self._pg_conn.execute(_PG_SCHEMA)
                 self._use_pg = True
                 return
@@ -146,6 +189,11 @@ class MetricsDB:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    async def _open_pg(self) -> _SerialPgConnection:
+        return _SerialPgConnection(
+            await asyncpg.connect(self._pg_dsn, command_timeout=_PG_COMMAND_TIMEOUT)
+        )
+
     async def _ensure_pg(self) -> bool:
         """Ensure the PostgreSQL connection is alive, reconnecting if needed.
 
@@ -157,19 +205,21 @@ class MetricsDB:
         """
         if not (self._use_pg and self._pg_dsn and asyncpg is not None):
             return False
-        if self._pg_conn is not None and not self._pg_conn.is_closed():
-            return True
-        try:
-            self._pg_conn = await asyncpg.connect(self._pg_dsn)
-            return True
-        except Exception:
-            self._pg_conn = None
-            if self._sqlite_conn is None:
-                self._sqlite_conn = await aiosqlite.connect(self._fallback_path)
-                self._sqlite_conn.row_factory = aiosqlite.Row
-                await self._sqlite_conn.executescript(_SQLITE_SCHEMA)
-                await self._sqlite_conn.commit()
-            return False
+        # Locked so that concurrent callers share one reconnect.
+        async with self._connect_lock:
+            if self._pg_conn is not None and not self._pg_conn.is_closed():
+                return True
+            try:
+                self._pg_conn = await self._open_pg()
+                return True
+            except Exception:
+                self._pg_conn = None
+                if self._sqlite_conn is None:
+                    self._sqlite_conn = await aiosqlite.connect(self._fallback_path)
+                    self._sqlite_conn.row_factory = aiosqlite.Row
+                    await self._sqlite_conn.executescript(_SQLITE_SCHEMA)
+                    await self._sqlite_conn.commit()
+                return False
 
     def _cutoff_iso(self, hours: int) -> str:
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)

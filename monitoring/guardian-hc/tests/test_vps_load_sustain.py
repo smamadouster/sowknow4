@@ -33,7 +33,6 @@ def _stub_checkers(guardian: GuardianHC, vps_result: list[dict]) -> None:
     )
     guardian.memory_checker.check = AsyncMock(return_value=[])
     guardian.celery_checker.check = AsyncMock(return_value=[])
-    guardian.ollama_checker.check = AsyncMock(return_value={"needs_healing": False})
     guardian.vps_load_checker = AsyncMock()
     guardian.vps_load_checker.check = AsyncMock(return_value=vps_result)
 

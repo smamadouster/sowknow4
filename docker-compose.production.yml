@@ -128,13 +128,25 @@ services:
         limits:
           memory: 512m
           cpus: '0.5'
-    command: redis-server --requirepass ${REDIS_PASSWORD}
+    # requirepass lives in a host-staged, root-owned 0600 config file
+    # (/run/secrets/redis.conf) bind-mounted read-only; the credential is
+    # never placed in the server argv, Compose interpolation, or Git.
+    # The entrypoint validates both /run/secrets files, copies the config into
+    # a private tmpfs owned by the redis user, then drops privileges.
+    entrypoint: ["/usr/local/bin/redis-entrypoint.sh"]
+    command: []
     volumes:
       - sowknow-redis-data:/data
+      - /run/secrets/redis.conf:/run/secrets/redis.conf:ro
+      - /run/secrets/redis_password:/run/secrets/redis_password:ro
+      - ./docker/redis/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    tmpfs:
+      - /run/sowknow-redis:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=999,gid=1000
     networks:
       - sowknow-net
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      # Healthcheck runs as root (image default user) and reads the 0600 secret.
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning ping']
       interval: 30s
       timeout: 5s
       retries: 3
@@ -602,7 +614,7 @@ services:
       # JWT_SECRET is not needed by the frontend runtime; middleware only checks
       # cookie presence and the backend validates tokens cryptographically.
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     networks:
       - sowknow-net
     depends_on:
@@ -764,17 +776,18 @@ services:
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
-      - REDIS_PASSWORD=${REDIS_PASSWORD}
       - GMAIL_SMTP_USER=${GMAIL_SMTP_USER}
       - GMAIL_SMTP_PASSWORD=${GMAIL_SMTP_PASSWORD}
       - GUARDIAN_DB_PASSWORD=${GUARDIAN_DB_PASSWORD}
       - GUARDIAN_PROBE_PASSWORD=${GUARDIAN_PROBE_PASSWORD}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD}
       - GUARDIAN_LOG_DIR=/tmp
+      - GUARDIAN_MAINTENANCE_FLAG=/var/lib/guardian/maintenance/redis-rotation.flag
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./monitoring/guardian-hc/guardian-hc.sowknow4.yml:/config/guardian-hc.yml:ro
       - ./monitoring/guardian-hc/runbooks:/app/runbooks:ro
+      - /var/lib/guardian-maintenance:/var/lib/guardian/maintenance:ro
       - /proc:/host/proc:ro
     networks:
       - sowknow-net
@@ -810,14 +823,20 @@ networks:
     driver: bridge
 
 # ---------------------------------------------------------------------------
-# Docker secrets — mount secret files from ./secrets/<name>
-# Each file must contain only the raw secret value (no quotes, no newlines).
+# Docker secrets — non-Redis secret files live under ./secrets/<name>
+# Secret files contain only the raw value (no quotes, no newlines).
+#
+# Redis auth files are NOT repo secrets: the redis service bind-mounts the
+# host files /run/secrets/redis_password and /run/secrets/redis.conf
+# (root:root 0600) read-only. Stage them per
+# docs/operations/REDIS_SECRET_ROTATION_PHASE2.md. The redis entrypoint copies
+# the config into a private tmpfs (0600, redis uid 999/gid 1000) and drops
+# privileges; no credential is passed in argv or environment.
 #
 # Setup (one-time on the host):
 #   mkdir -p ./secrets
 #   echo -n "your-jwt-secret-here"      > ./secrets/jwt_secret
 #   echo -n "your-encryption-key-here"  > ./secrets/encryption_key
-#   echo -n "your-redis-password-here"  > ./secrets/redis_password
 #   echo -n "your-db-password-here"     > ./secrets/database_password
 #   chmod 600 ./secrets/*
 #
@@ -832,7 +851,5 @@ secrets:
     file: ./secrets/jwt_secret
   encryption_key:
     file: ./secrets/encryption_key
-  redis_password:
-    file: ./secrets/redis_password
   database_password:
     file: ./secrets/database_password

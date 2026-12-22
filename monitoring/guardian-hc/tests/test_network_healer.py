@@ -98,6 +98,39 @@ class TestHeal:
         assert "fallback" in actions_str
 
     @pytest.mark.asyncio
+    async def test_fallback_nft_flush_is_gated_before_mutation(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "GUARDIAN_MAINTENANCE_FLAG",
+            str(tmp_path / "redis-rotation.flag"),
+        )
+        checks = iter([False, True])
+        monkeypatch.setattr(
+            "guardian_hc.healers.network_healer.maintenance_enabled",
+            lambda: next(checks),
+        )
+        healer = _make_healer()
+        stale = [_stale("br-6d25c565a449", [7])]
+        procs = [
+            _make_proc(0),
+            _make_proc(0, stdout="timeout\n"),
+            _make_proc(0),
+            _make_proc(0),
+        ]
+
+        with patch("asyncio.create_subprocess_exec", side_effect=procs) as mock_exec:
+            result = await healer.heal(stale_bridges=stale)
+
+        calls = [c.args for c in mock_exec.call_args_list]
+        assert not any("flush" in args for args in calls)
+        assert not any("restart" in args for args in calls)
+        assert result.get("maintenance_blocked") is True
+        assert any(
+            "maintenance gate active" in action for action in result["actions"]
+        )
+
+    @pytest.mark.asyncio
     async def test_partial_deletion_continues(self):
         """If one handle deletion fails, remaining handles are still attempted."""
         healer = _make_healer()

@@ -47,3 +47,24 @@ class TestDiskHealer:
         assert result["healed"] is True
         paths = [c.args[0] for c in client.post.await_args_list]
         assert "/build/prune" not in paths
+
+    @pytest.mark.asyncio
+    async def test_gate_blocks_before_any_mutation(self, tmp_path, monkeypatch):
+        flag = tmp_path / "redis-rotation.flag"
+        flag.write_text("operator hold\n", encoding="utf-8")
+        monkeypatch.setenv("GUARDIAN_MAINTENANCE_FLAG", str(flag))
+        client = _mock_client()
+        proc = _mock_proc()
+        with patch(
+            "guardian_hc.healers.disk_healer.httpx.AsyncClient",
+            return_value=client,
+        ) as client_cls, patch(
+            "guardian_hc.healers.disk_healer.asyncio.create_subprocess_shell",
+            new=AsyncMock(return_value=proc),
+        ) as subproc:
+            result = await DiskHealer().heal()
+        assert result["healed"] is False
+        assert result.get("maintenance_blocked") is True
+        client_cls.assert_not_called()
+        client.post.assert_not_awaited()
+        subproc.assert_not_called()

@@ -15,6 +15,8 @@ Commands run on the HOST via nsenter (PID 1).
 import asyncio
 import structlog
 
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+
 logger = structlog.get_logger()
 
 
@@ -51,6 +53,23 @@ class NetworkHealer:
         stale = [s for s in (stale_bridges or []) if s.get("handles")]
         if not stale:
             return {"healed": False, "error": "no stale handles to delete", "actions": actions}
+
+        # Maintenance gate: never run any nftables delete/flush mutation while
+        # the operator flag is active. Checked before the first host command.
+        if maintenance_enabled():
+            logger.warning(
+                "maintenance.restart_blocked",
+                container="docker-daemon",
+                source="network_healer",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return {
+                "healed": False,
+                "action": "blocked_maintenance",
+                "error": "Guardian maintenance gate is active; network heal blocked",
+                "maintenance_blocked": True,
+                "actions": actions,
+            }
 
         logger.warning(
             "network_healer.deleting_stale_handles",
@@ -98,23 +117,46 @@ class NetworkHealer:
         # Step 3: Fallback — flush entire chain + restart Docker
         # Used when surgical deletion wasn't sufficient (e.g. nft version quirk).
         logger.warning("network_healer.fallback_flush", reason="probe still failing after handle deletion")
+        rc = 1  # tracks fallback nft flush success
         rc2 = 1  # tracks docker restart success in fallback
-        rc, _, err = await _host_exec(
-            "nft", "flush", "chain", "ip", "raw", "PREROUTING",
-            timeout=10,
-        )
-        if rc == 0:
-            actions.append("fallback: nftables raw PREROUTING flushed")
-            rc2, _, _ = await _host_exec(
-                "systemctl", "restart", "docker",
-                timeout=60,
+
+        # The gate can become active after the pre-delete check; re-check
+        # before the fallback nft flush so no fallback mutation runs while
+        # maintenance is paused.
+        fallback_blocked = maintenance_enabled()
+        if fallback_blocked:
+            logger.warning(
+                "maintenance.restart_blocked",
+                container="docker-daemon",
+                source="network_healer",
+                flag_path=str(maintenance_flag_path()),
             )
-            if rc2 == 0:
-                actions.append("fallback: Docker daemon restarted")
+            actions.append(
+                "fallback: nftables flush and Docker daemon restart skipped — maintenance gate active"
+            )
+        else:
+            rc, _, err = await _host_exec(
+                "nft", "flush", "chain", "ip", "raw", "PREROUTING",
+                timeout=10,
+            )
+            if rc == 0:
+                actions.append("fallback: nftables raw PREROUTING flushed")
+                rc2, _, _ = await _host_exec(
+                    "systemctl", "restart", "docker",
+                    timeout=60,
+                )
+                if rc2 == 0:
+                    actions.append("fallback: Docker daemon restarted")
 
         healed = bool(deleted) or (rc == 0 and rc2 == 0)
         logger.info("network_healer.complete", healed=healed, actions=actions)
-        return {"healed": healed, "actions": actions}
+        result = {"healed": healed, "actions": actions}
+        if fallback_blocked:
+            result.update(
+                action="blocked_maintenance",
+                maintenance_blocked=True,
+            )
+        return result
 
     async def _tcp_probe_verify(self) -> bool:
         """Quick TCP probe: backend → redis:6379. Returns True if OK."""

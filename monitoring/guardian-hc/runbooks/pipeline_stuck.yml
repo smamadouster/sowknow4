@@ -219,6 +219,6 @@ steps:
       • `docker logs sowknow-celery-heavy`
       • `docker logs sowknow-embed-server`
       • Check pipeline_stages for error messages
-      • Check Redis: `redis-cli LLEN pipeline.embed`
+      • Check Redis: `docker exec sowknow-redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning LLEN pipeline.embed'`
       • Check for OOM: `dmesg | grep -i oom`
     terminal: true

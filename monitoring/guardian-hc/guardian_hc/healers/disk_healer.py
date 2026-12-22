@@ -1,6 +1,12 @@
 import asyncio
 import json
+
 import httpx
+import structlog
+
+from guardian_hc.maintenance import maintenance_enabled, maintenance_flag_path
+
+logger = structlog.get_logger()
 
 
 class DiskHealer:
@@ -8,6 +14,23 @@ class DiskHealer:
         self.config = config or {}
 
     async def heal(self) -> dict:
+        # The maintenance pause must cover disk work too: Docker prune,
+        # build-cache prune, and log deletion are all mutations.
+        if maintenance_enabled():
+            logger.warning(
+                "maintenance.restart_blocked",
+                container="host-disk",
+                source="disk_healer",
+                flag_path=str(maintenance_flag_path()),
+            )
+            return {
+                "healed": False,
+                "action": "blocked_maintenance",
+                "error": "Guardian maintenance gate is active; disk heal blocked",
+                "maintenance_blocked": True,
+                "actions": [],
+            }
+
         cleaned = []
         try:
             if self.config.get("auto_clean", {}).get("docker_prune", True):

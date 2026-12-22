@@ -3396,6 +3396,105 @@
       "related_bugs": [],
       "occurrences": 1,
       "last_seen": "2026-05-18"
+    },
+    {
+      "id": "bug-208",
+      "timestamp": "2026-12-22",
+      "error_message": "sowknow-redis would not start after a reboot (found by inspection)",
+      "file": "docker/redis/sowknow-redis-secrets.tmpfiles.conf",
+      "root_cause": "Redis secret files were staged only on /run, a tmpfs",
+      "fix": "Root-only copy in /etc/sowknow/secrets restored by systemd-tmpfiles before docker",
+      "tags": [
+        "redis",
+        "secrets",
+        "tmpfs",
+        "reboot"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-209",
+      "timestamp": "2026-12-22",
+      "error_message": "heal_suppressed for nonexistent sowknow-celery-worker",
+      "file": "monitoring/guardian-hc/guardian_hc/core.py",
+      "root_cause": "_init_v2 did not pass the celery and vps_load sections to InfrastructurePlugin, so defaults were used",
+      "fix": "Pass both sections",
+      "tags": [
+        "guardian",
+        "celery",
+        "config"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-210",
+      "timestamp": "2026-12-22",
+      "error_message": "Guardian repeatedly restarts healthy Redis; audit shows success=f and no reason",
+      "file": "monitoring/guardian-hc/guardian_hc/core.py",
+      "root_cause": "One failed TCP probe triggered a restart; **heal overwrote the action, and success/details were never set",
+      "fix": "Three consecutive failures required; audit keeps reason, outcome and probe error",
+      "tags": [
+        "guardian",
+        "redis",
+        "tcp",
+        "audit"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-211",
+      "timestamp": "2026-12-22",
+      "error_message": "verify_redis_env.py RESULT=FAIL although all credentials match",
+      "file": "scripts/verify_redis_env.py",
+      "root_cause": "Checker required REDIS_URL in .env, but Compose derives it from REDIS_PASSWORD",
+      "fix": "REDIS_URL optional (NOT_SET); still must match when set; test pins the Compose premise",
+      "tags": [
+        "redis",
+        "checker"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-212",
+      "timestamp": "2026-12-22",
+      "error_message": "pre-commit hook ignored: not set as executable",
+      "file": ".githooks/pre-commit",
+      "root_cause": "Hooks and verify_tree.sh were committed as 100644; the hook also skips verify_tree.sh unless it is executable",
+      "fix": "Committed as 100755",
+      "tags": [
+        "git",
+        "hooks"
+      ],
+      "related_bugs": [],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
+    },
+    {
+      "id": "bug-213",
+      "timestamp": "2026-12-22",
+      "error_message": "trends.write.error: cannot perform operation: another operation is in progress",
+      "file": "monitoring/guardian-hc/guardian_hc/db.py",
+      "root_cause": "Concurrent patrols shared one asyncpg connection, which allows one operation at a time; failed heal audit writes were swallowed silently",
+      "fix": "Queue operations on the connection, lock reconnects, 30s command timeout, log failed audit writes",
+      "tags": [
+        "guardian",
+        "asyncpg",
+        "concurrency",
+        "audit"
+      ],
+      "related_bugs": [
+        "bug-210"
+      ],
+      "occurrences": 1,
+      "last_seen": "2026-12-22"
     }
   ]
 }

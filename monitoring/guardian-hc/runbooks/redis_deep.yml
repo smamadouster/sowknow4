@@ -14,7 +14,7 @@ steps:
     name: "PING Redis with credentials"
     action: exec
     container: sowknow-redis
-    command: "redis-cli {redis_auth} PING"
+    command: 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning PING'
     expect_in_stdout: "PONG"
     reject_in_stdout: "NOAUTH"
     reject_in_stderr: "NOAUTH"
@@ -38,7 +38,7 @@ steps:
     name: "Check Redis memory usage"
     action: exec
     container: sowknow-redis
-    command: "redis-cli {redis_auth} INFO memory | grep used_memory_human"
+    command: 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning INFO memory | grep used_memory_human'
     expect_returncode: 0
     timeout: 10
     on_success: check_connected_clients
@@ -49,7 +49,7 @@ steps:
     name: "Check connected clients count"
     action: exec
     container: sowknow-redis
-    command: "redis-cli {redis_auth} CLIENT LIST | wc -l"
+    command: 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning CLIENT LIST | wc -l'
     expect_returncode: 0
     timeout: 10
     on_success: resolved
@@ -69,7 +69,7 @@ steps:
     name: "Re-verify Redis after restart"
     action: exec
     container: sowknow-redis
-    command: "redis-cli {redis_auth} PING"
+    command: 'REDISCLI_AUTH="$(cat /run/secrets/redis_password)" redis-cli --no-auth-warning PING'
     expect_in_stdout: "PONG"
     timeout: 10
     on_success: resolved
@@ -87,9 +87,10 @@ steps:
     message: >-
       ⚠️ *Guardian runbook: redis_deep*
 
-      Probe config error — redis-cli PING returned NOAUTH (no password sent).
-      Redis itself is healthy. Fix: set redis_password in guardian-hc.yml
-      under plugins.probes or celery config.
+      Probe config error — authenticated redis-cli PING returned NOAUTH.
+      Redis itself is healthy. Fix: ensure /run/secrets/redis_password is
+      mounted read-only in sowknow-redis and readable by the healthcheck/exec
+      user; the Redis config requirepass must match it.
       No containers were restarted.
     terminal: true
 

@@ -20,9 +20,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.models.document import Document, DocumentChunk
-from app.models.pipeline import PipelineStage
+from app.models.pipeline import PipelineStage, StageEnum
 from app.services import embed_client
-from app.tasks import embedding_tasks, pipeline_tasks
+from app.tasks import (
+    embedding_tasks,
+    pipeline_orchestrator,
+    pipeline_sweeper,
+    pipeline_tasks,
+)
 
 TEST_PG_URL = os.getenv("TEST_PG_URL")
 pytestmark = [
@@ -282,28 +287,92 @@ def dropping(error):
     return answer, requests
 
 
-@pytest.mark.parametrize(
-    "error", [httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout]
-)
-def test_a_chunk_that_gets_no_answer_fails_the_stage_visibly(pg, servers, error):
-    """Ruling on FLAG-01: a dropped connection or a timeout is not isolated. The real stage
-    task gives up after bounded retries: document in error, flag false, nothing stored.
-    """
+NO_ANSWER = [httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout]
+
+
+def add_chunked_document(pg):
+    """Ten chunks without vectors, and the stages before the embed stage completed."""
+    document, ids = add_document(pg, [(f"t{n}", None) for n in range(10)])
+    for stage in ("uploaded", "ocr", "chunked"):
+        execute(
+            pg,
+            "INSERT INTO sowknow.pipeline_stages (id, document_id, stage, status, attempt, max_attempts)"
+            " VALUES (gen_random_uuid(), :doc, :stage, 'completed', 1, 3)",
+            doc=document,
+            stage=stage,
+        )
+    return document, ids
+
+
+def state_of(pg, document):
+    return execute(
+        pg,
+        "SELECT s.status::text AS stage, s.error_message, d.status::text AS document,"
+        " d.pipeline_stage, d.pipeline_error"
+        " FROM sowknow.pipeline_stages s JOIN sowknow.documents d ON d.id = s.document_id"
+        " WHERE d.id = :id AND s.stage = 'embedded'",
+        id=document,
+    )[0]
+
+
+@pytest.mark.parametrize("error", NO_ANSWER)
+def test_a_chunk_that_gets_no_answer_ends_in_error_through_the_sweeper(
+    pg, servers, monkeypatch, error
+):
+    """Ruling V7: a lost connection or a timeout is not isolated. The real task and the real
+    sweeper retry a bounded number of times, then the document is in error. It never looks
+    embedded on the way, and nothing is stored."""
     answer, requests = dropping(error)
     servers(answer)
-    document, _ = add_document(pg, [(f"t{n}", None) for n in range(10)])
+    document, _ = add_chunked_document(pg)
+
+    def dispatch(document_id, from_stage, force=False):
+        assert (document_id, from_stage) == (str(document), StageEnum.EMBEDDED)
+        pipeline_tasks.embed_stage.apply(args=[document_id])
+        return "dispatched"
+
+    monkeypatch.setattr(pipeline_orchestrator, "dispatch_document", dispatch)
+    dispatch(str(document), StageEnum.EMBEDDED)
+    history = []
+    for _ in range(20):  # 20 sweeps, 70 minutes apart
+        state = state_of(pg, document)
+        history.append((state.document, len(requests)))
+        assert norms(pg) == [None] * 10
+        assert flag_of(pg, document) is False
+        assert state.stage != "completed"
+        assert state.document != "indexed"
+        assert state.pipeline_stage in ("chunked", "failed")
+        execute(
+            pg,
+            "UPDATE sowknow.pipeline_stages SET started_at = started_at - interval '70 minutes',"
+            " updated_at = updated_at - interval '70 minutes'",
+        )
+        assert pipeline_sweeper.pipeline_sweeper.run().get("status") != "skipped"
+    state = state_of(pg, document)
+    assert (state.stage, state.document) == ("failed", "error")
+    assert state.error_message and state.pipeline_error
+    in_error = [requests for status, requests in history if status == "error"]
+    assert len(in_error) >= 10  # it got there early
+    assert set(in_error) == {len(requests)}  # and nothing was sent any more
+    assert 1 < len(requests) <= 6 * 36  # 6 rounds of 6 runs, each 3 tries on 2 servers
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="FLAG-02: retry(exc=...) re-raises exc, so the failure branch of _stage_task never runs",
+)
+@pytest.mark.parametrize("error", NO_ANSWER)
+def test_flag_02_a_failed_stage_shows_as_soon_as_its_retries_are_used_up(
+    pg, servers, error
+):
+    """Without waiting for the sweeper. Remove the xfail together with the fix."""
+    answer, _ = dropping(error)
+    servers(answer)
+    document, _ = add_chunked_document(pg)
     pipeline_tasks.embed_stage.apply(args=[str(document)])
-    # At most 6 runs of the stage, each at most 3 tries on 2 servers
-    assert 1 < len(requests) <= 36
-    assert norms(pg) == [None] * 10
-    assert flag_of(pg, document) is False
-    stage = execute(
-        pg, "SELECT status::text, error_message FROM sowknow.pipeline_stages"
-    )
-    assert [row.status.lower() for row in stage] == ["failed"]
-    assert stage[0].error_message
-    row = execute(pg, "SELECT status::text, pipeline_error FROM sowknow.documents")[0]
-    assert row.status.lower() == "error" and row.pipeline_error
+    state = state_of(pg, document)
+    assert (state.stage, state.document) == ("failed", "error")
+    assert state.error_message and state.pipeline_error
 
 
 def test_the_repair_tool_fills_the_others_afterwards(pg, servers, capsys, monkeypatch):

@@ -73,7 +73,7 @@ class EmbeddingServiceONNX:
 
     def encode_query(self, text: str) -> list[float]:
         if not text or not text.strip():
-            return [0.0] * EMBEDDING_DIM
+            raise ValueError("Cannot embed blank text")
         return self._encode_raw([f"query: {text}"])[0].tolist()
 
     def health_check(self) -> dict:
@@ -96,12 +96,13 @@ class EmbeddingServiceONNX:
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        self._session = ort.InferenceSession(
+        session = ort.InferenceSession(
             str(model_path),
             sess_options=opts,
             providers=["CPUExecutionProvider"],
         )
         self._tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
+        self._session = session  # last: a set session is what "loaded" means
         logger.info("ONNX model loaded.")
 
     def _encode_raw(self, texts: list[str]) -> np.ndarray:

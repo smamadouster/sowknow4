@@ -89,14 +89,23 @@ class EmbeddingService:
 
         except Exception as e:
             self._load_error = str(e)
-            # Do NOT re-raise: graceful degradation — backend container runs without
-            # sentence_transformers (requirements-minimal.txt).  Semantic search will
-            # be skipped and keyword-only results returned.
+            # Do NOT re-raise: the embed server must stay up to report the error on
+            # /health, and the backend container has no sentence_transformers
+            # (requirements-minimal.txt).  The encode methods raise instead.
             logger.warning(
                 f"Embedding model unavailable (sentence_transformers not installed or "
                 f"model download failed): {str(e)}. "
                 f"Semantic search disabled; keyword search will still work."
             )
+
+    def _require_model(self) -> None:
+        """Load the model on first use; raise RuntimeError when it is unavailable."""
+        if self._model is None and self._load_error is None:
+            with self._load_lock:
+                if self._model is None and self._load_error is None:
+                    self._load_model()
+        if not self.can_embed:
+            raise RuntimeError("Embedding model is not loaded")
 
     def get_memory_stats(self) -> dict[str, Any]:
         """Return memory usage statistics for the embedding service process."""
@@ -142,9 +151,8 @@ class EmbeddingService:
         """
         Generate embeddings for a list of texts.
 
-        Returns zero vectors when the model is unavailable (graceful degradation for
-        the backend container which runs without sentence_transformers).  Callers
-        should check ``can_embed`` before using results for vector similarity.
+        Raises RuntimeError when the model is unavailable: a made-up vector would be
+        stored as if it were real, and the text would silently drop out of search.
 
         Args:
             texts: List of text strings to encode
@@ -157,16 +165,7 @@ class EmbeddingService:
         if not texts:
             return []
 
-        # Trigger lazy model loading if not yet attempted (thread-safe)
-        if self._model is None and self._load_error is None:
-            with self._load_lock:
-                if self._model is None and self._load_error is None:
-                    self._load_model()
-
-        # Graceful degradation: model not available in backend container
-        if not self.can_embed:
-            logger.debug("Embedding model not available; returning zero vectors (semantic search disabled).")
-            return [[0.0] * self.embedding_dim for _ in texts]
+        self._require_model()
 
         try:
             # Preprocess texts - add prefix for e5 model
@@ -211,12 +210,14 @@ class EmbeddingService:
             raise
 
     def encode_single(self, text: str) -> list[float]:
-        """Generate embedding for a single text (uses 'passage:' prefix)."""
-        if not text or not text.strip():
-            return [0.0] * self.embedding_dim
+        """Generate embedding for a single text (uses 'passage:' prefix).
 
-        result = self.encode([text])
-        return result[0] if result else [0.0] * self.embedding_dim
+        Raises ValueError for blank text, which has no meaningful embedding.
+        """
+        if not text or not text.strip():
+            raise ValueError("Cannot embed blank text")
+
+        return self.encode([text])[0]
 
     def encode_query(self, text: str) -> list[float]:
         """Generate embedding for a search query (uses 'query:' prefix).
@@ -225,15 +226,13 @@ class EmbeddingService:
         documents.  encode() / encode_single() apply the passage prefix and are
         used at indexing time.  This method applies the query prefix and should
         be used at search time.
+
+        Raises ValueError for blank text, RuntimeError when the model is unavailable.
         """
         if not text or not text.strip():
-            return [0.0] * self.embedding_dim
+            raise ValueError("Cannot embed blank text")
 
-        if self._model is None and self._load_error is None:
-            self._load_model()
-
-        if not self.can_embed:
-            return [0.0] * self.embedding_dim
+        self._require_model()
 
         try:
             with self._encode_lock:

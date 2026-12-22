@@ -164,6 +164,8 @@ class HybridSearchService:
                 "Keyword-only results will be returned."
             )
             return []
+        if not query.strip():
+            return []  # nothing to embed; raising would roll back the caller's session
         logger.info("semantic_search CONTINUING query=%s", query)
 
         # Generate query embedding (with cache).
@@ -647,7 +649,7 @@ class HybridSearchService:
         user: User = None,
     ) -> list[SearchResult]:
         """Semantic search over articles using pgvector."""
-        if not embedding_service.can_embed:
+        if not query.strip() or not embedding_service.can_embed:
             return []
 
         # Same embedding cache as semantic_search — the chunk + article vector

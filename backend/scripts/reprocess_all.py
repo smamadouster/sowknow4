@@ -9,13 +9,18 @@ Run inside the backend container:
     python /app/scripts/reprocess_all.py --embeddings-only   # just backfill embeddings
 """
 import argparse
+import sys
 
 from app.database import SessionLocal
 from app.models.document import Document, DocumentChunk, DocumentStatus
 
 
 def backfill_embeddings(db):
-    """Generate embeddings for chunks that have none."""
+    """Generate embeddings for chunks that have none.
+
+    Returns (chunks updated, documents failed). A document is only marked embedded
+    when every one of its missing vectors was generated.
+    """
     from app.services.embedding_service import embedding_service
 
     docs = (
@@ -25,6 +30,7 @@ def backfill_embeddings(db):
     )
 
     total_updated = 0
+    failed_documents = 0
     for doc in docs:
         chunks = (
             db.query(DocumentChunk)
@@ -51,9 +57,10 @@ def backfill_embeddings(db):
                 embeddings = embedding_service.encode(
                     texts=batch_texts, batch_size=batch_size, show_progress=False
                 )
-                for j, chunk in enumerate(batch_chunks):
-                    if j < len(embeddings):
-                        chunk.embedding_vector = embeddings[j]
+                if len(embeddings) != len(batch_chunks) or not all(any(e) for e in embeddings):
+                    raise RuntimeError("missing or zero vector returned")
+                for chunk, embedding in zip(batch_chunks, embeddings, strict=True):
+                    chunk.embedding_vector = embedding
                 db.commit()
                 total_updated += len(batch_texts)
                 print(f"    Batch {i // batch_size + 1}: {len(batch_texts)} chunks embedded")
@@ -63,9 +70,19 @@ def backfill_embeddings(db):
 
         except Exception as e:
             db.rollback()
-            print(f"    ERROR embedding {doc.original_filename}: {e}")
+            failed_documents += 1
+            # Class name only: a database error quotes the chunk text and vectors
+            print(f"    ERROR embedding document {doc.id}: {type(e).__name__}")
 
-    return total_updated
+    return total_updated, failed_documents
+
+
+def run_backfill(db):
+    updated, failed = backfill_embeddings(db)
+    print(f"\nDone! Updated {updated} chunks with embeddings.")
+    if failed:
+        print(f"{failed} document(s) FAILED and are not marked as embedded. Is the embedding model available here?")
+        sys.exit(1)
 
 
 def main():
@@ -105,8 +122,7 @@ def main():
 
         if args.embeddings_only:
             print("\n=== BACKFILLING EMBEDDINGS ONLY ===")
-            updated = backfill_embeddings(db)
-            print(f"\nDone! Updated {updated} chunks with embeddings.")
+            run_backfill(db)
             return
 
         # 4. Find documents needing reprocessing
@@ -144,8 +160,7 @@ def main():
         # 6. Backfill embeddings for indexed docs
         if no_embedding > 0:
             print(f"\n=== BACKFILLING EMBEDDINGS FOR {no_embedding} CHUNKS ===")
-            updated = backfill_embeddings(db)
-            print(f"\nDone! Updated {updated} chunks with embeddings.")
+            run_backfill(db)
         else:
             print("\nAll chunks have embeddings.")
 

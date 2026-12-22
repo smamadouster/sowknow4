@@ -291,14 +291,14 @@ class EmbedClient:
     def encode_single(self, text: str) -> list[float]:
         """Generate a passage embedding for a single text. Raises on server failure."""
         if not text or not text.strip():
-            return [0.0] * EMBEDDING_DIM
+            raise ValueError("Cannot embed blank text")
         result = self._post_with_retry("/embed", {"texts": [text], "batch_size": 1}, _SINGLE_ENCODE_TIMEOUT)
         return result[0]  # type: ignore[index]
 
     def encode_query(self, text: str) -> list[float]:
         """Generate a query embedding (uses 'query:' prefix internally). Raises on server failure."""
         if not text or not text.strip():
-            return [0.0] * EMBEDDING_DIM
+            raise ValueError("Cannot embed blank text")
         return self._post_with_retry("/embed-query", {"text": text}, _QUERY_TIMEOUT)
 
     async def encode_async(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:

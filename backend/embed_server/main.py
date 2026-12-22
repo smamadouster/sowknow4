@@ -238,9 +238,9 @@ async def embed(req: EmbedRequest) -> list[list[float]]:
 
 @app.post("/embed-query")
 async def embed_query(req: EmbedQueryRequest) -> list[float]:
-    if not req.text or not req.text.strip():
-        return [0.0] * svc.embedding_dim
     if not svc.can_embed:
         raise HTTPException(status_code=503, detail="Embedding model not loaded")
+    if not req.text.strip():
+        raise HTTPException(status_code=422, detail="Cannot embed blank text")
     result = await batcher.submit("query", [req.text])
     return result[0]
